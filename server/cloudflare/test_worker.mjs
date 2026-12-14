@@ -1,7 +1,7 @@
 // Unit tests for the Worker, with global fetch mocked so no provider is called.
 //   node test_worker.mjs
-import worker, { __modelCache } from './worker.js';
-const modelCacheReset = () => __modelCache?.clear?.();
+import worker, { __modelCache, __droppedParams } from './worker.js';
+const modelCacheReset = () => { __modelCache?.clear?.(); __droppedParams?.clear?.(); };
 
 let ok = 0, bad = 0;
 const check = (name, cond, detail = '') => {
@@ -103,7 +103,7 @@ check('data: 前綴被剝掉', lastCall.body.contents[0].parts[0].inline_data.da
 check('送出 catalog', lastCall.body.contents[0].parts.some((p) => (p.text || '').startsWith('CATALOG:')));
 check('system prompt 禁止回傳熱量', lastCall.body.systemInstruction.parts[0].text.includes('Do NOT return calories'));
 check('要求一道菜一筆', lastCall.body.systemInstruction.parts[0].text.includes('FOUR entries'));
-check('temperature 0', lastCall.body.generationConfig.temperature === 0);
+check('預設帶 temperature 0', lastCall.body.generationConfig.temperature === 0);
 check('要求 JSON 輸出', lastCall.body.generationConfig.responseMimeType === 'application/json');
 check('API key 走標頭不走網址', lastCall.init.headers['x-goog-api-key'] === 'gem-key' && !lastCall.url.includes('gem-key'));
 check('回報 token 用量', r.json.usage?.input === 2100 && r.json.usage?.output === 180);
@@ -185,6 +185,31 @@ modelCacheReset();
 nextReply = () => reply(404, { error: { message: 'model: x was not found. It was retired.' } })();
 r = await call({ image: IMG });
 check('探索後仍退役則放棄而非無限重試', r.status === 404, `${r.status}`);
+
+console.log('\n=== 參數被拒時自動卸除 ===');
+modelCacheReset();
+let tries = 0;
+nextReply = () => {
+  tries += 1;
+  if (tries === 1) return reply(400, { error: { message: '`temperature` is deprecated for this model.' } })();
+  return geminiSays(DISHES)();
+};
+geminiList = { models: [{ name: 'models/gemini-9-flash', supportedGenerationMethods: ['generateContent'] }] };
+r = await call({ image: IMG });
+check('卸掉 temperature 後成功', r.status === 200 && r.json.dishes.length === 3, `${r.status} ${JSON.stringify(r.json)}`);
+check('重試時不再送 temperature', lastCall.body.generationConfig.temperature === undefined, JSON.stringify(lastCall.body.generationConfig));
+check('只重試一次', tries === 2, `tries=${tries}`);
+
+// 記住之後，同一個模型的下一個請求一開始就不帶
+nextReply = geminiSays(DISHES);
+r = await call({ image: IMG });
+check('已記住，後續請求直接省略', lastCall.body.generationConfig.temperature === undefined);
+
+console.log('\n=== 只卸除白名單內的參數 ===');
+modelCacheReset();
+nextReply = () => reply(400, { error: { message: '`system` is deprecated for this model.' } })();
+r = await call({ image: IMG });
+check('不在白名單的參數不卸除，直接回報', r.status === 400 && /system/.test(r.json.error || ''), `${r.status} ${JSON.stringify(r.json)}`);
 
 console.log(`\n通過 ${ok} 項，失敗 ${bad} 項`);
 process.exit(bad ? 1 : 0);
