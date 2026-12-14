@@ -1201,17 +1201,29 @@ function showSignin() {
   root.hidden = false;
   note.innerHTML = '名稱只是用來分開每個人的紀錄，<b>沒有密碼也不是登入</b> —— 知道名稱的人都看得到這份紀錄。';
 
+  const btn = $('#signin-go');
   const go = async (name) => {
+    const label = btn.textContent;
     try {
-      $('#signin-go').disabled = true;
+      btn.disabled = true;
+      btn.textContent = '載入中…';
       await db.setUser(name);
       const { moved } = await db.migrateLocalToCloud();
-      root.hidden = true;
+      // Render BEFORE uncovering. Hiding the overlay first left the app blank
+      // for as long as the first Firestore round trip took -- measured at 4.5 s
+      // on a throttled connection, and the user hit it on a phone. Tapping a tab
+      // appeared to fix it only because go() renders synchronously.
       await startApp();
+      root.hidden = true;
       if (moved) toast(`已把這台裝置原本的 ${moved} 筆紀錄歸到「${db.currentUser().name}」`, 'ok');
     } catch (e) {
-      note.innerHTML = `<b style="color:var(--danger)">${esc(e.message)}</b>`;
-      $('#signin-go').disabled = false;
+      // Make sure the overlay is the thing on screen, otherwise this message is
+      // written into a hidden element and the failure is invisible.
+      root.hidden = false;
+      note.innerHTML = `<b style="color:var(--danger)">${esc(e.message)}</b>`
+        + '<br>紀錄沒有遺失。可以再試一次，或檢查網路。';
+      btn.disabled = false;
+      btn.textContent = label;
     }
   };
 
@@ -1293,6 +1305,10 @@ async function startApp() {
     // With Firebase configured and nobody chosen, the app cannot know which
     // records to load, so it asks before doing anything else.
     if (firebaseConfigured() && !db.currentUser()) { showSignin(); return; }
+    // startApp awaits the first Firestore read, which is seconds on a phone.
+    // Without this the reload path shows the shell around an empty page, which
+    // is the same bug the sign-in path had.
+    $('#view').innerHTML = '<div class="card"><div class="empty"><span class="e-ico">◌</span>載入紀錄中…</div></div>';
     await startApp();
   } catch (e) {
     $('#view').innerHTML = `<div class="card"><h2>啟動失敗</h2><p class="hint">${esc(e.message)}</p></div>`;
