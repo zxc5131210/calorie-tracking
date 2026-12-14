@@ -1,0 +1,136 @@
+// Unit tests for the Worker, with global fetch mocked so no provider is called.
+//   node test_worker.mjs
+import worker from './worker.js';
+
+let ok = 0, bad = 0;
+const check = (name, cond, detail = '') => {
+  if (cond) { ok++; console.log(`  ✓ ${name}`); }
+  else { bad++; console.log(`  ✗ ${name}  ${detail}`); }
+};
+
+const ENV = {
+  APP_TOKEN: 'secret-token',
+  GEMINI_API_KEY: 'gem-key',
+  ALLOWED_ORIGIN: 'https://zxc5131210.github.io',
+};
+
+const IMG = 'A'.repeat(400);
+let lastCall = null;
+let nextReply = null;
+
+globalThis.fetch = async (url, init) => {
+  lastCall = { url: String(url), init, body: JSON.parse(init.body) };
+  return nextReply();
+};
+
+const reply = (status, body) => () =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+const geminiSays = (text, usage = { promptTokenCount: 2100, candidatesTokenCount: 180 }) =>
+  reply(200, { candidates: [{ content: { parts: [{ text }] } }], usageMetadata: usage });
+
+const call = async (body, { token = 'secret-token', method = 'POST', env = ENV } = {}) => {
+  const req = new Request('https://w.example.com/', {
+    method,
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      'content-type': 'application/json',
+    },
+    ...(method === 'POST' ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+  });
+  const res = await worker.fetch(req, env);
+  let json = null;
+  try { json = res.status === 204 ? {} : await res.json(); } catch { /* no body */ }
+  return { status: res.status, headers: res.headers, json };
+};
+
+const DISHES = '{"dishes":[' +
+  '{"name":"雞肉飯","catalog":"滷肉飯","container":"rice_bowl","fill":"full","servings":1,"note":"淋肉燥"},' +
+  '{"name":"燙青菜","catalog":"燙青菜","container":"small_plate","fill":"most","servings":1,"note":""},' +
+  '{"name":"貢丸湯","catalog":"清湯","container":"soup_bowl","fill":"half","servings":1,"note":""}]}';
+
+console.log('=== 驗證與方法 ===');
+nextReply = geminiSays(DISHES);
+let r = await call({ image: IMG }, { token: null });
+check('沒有 token -> 401', r.status === 401, JSON.stringify(r.json));
+r = await call({ image: IMG }, { token: 'wrong-token!!' });
+check('錯誤 token -> 401', r.status === 401);
+r = await call({ image: IMG }, { token: 'secret-tokenX' });
+check('長度不同的 token -> 401', r.status === 401);
+r = await call(null, { method: 'OPTIONS' });
+check('OPTIONS -> 204', r.status === 204);
+check('preflight 帶 CORS 標頭',
+  (await call(null, { method: 'OPTIONS' })).headers.get('access-control-allow-origin') === ENV.ALLOWED_ORIGIN);
+r = await call(null, { method: 'GET' });
+check('GET -> 405', r.status === 405);
+
+console.log('\n=== 輸入檢查 ===');
+r = await call({});
+check('沒有照片 -> 400', r.status === 400, JSON.stringify(r.json));
+r = await call('{ not json');
+check('壞掉的 JSON -> 400', r.status === 400);
+r = await call({ image: 'A'.repeat(7 * 1024 * 1024) });
+check('照片過大 -> 413', r.status === 413, JSON.stringify(r.json));
+
+console.log('\n=== 正常路徑（Gemini）===');
+nextReply = geminiSays(DISHES);
+r = await call({ image: `data:image/jpeg;base64,${IMG}`, mime: 'image/jpeg', catalog: ['滷肉飯', '燙青菜', '清湯'] });
+check('回 200', r.status === 200, JSON.stringify(r.json));
+check('三道菜', r.json.dishes?.length === 3, JSON.stringify(r.json.dishes));
+check('data: 前綴被剝掉', lastCall.body.contents[0].parts[0].inline_data.data === IMG);
+check('送出 catalog', lastCall.body.contents[0].parts.some((p) => (p.text || '').startsWith('CATALOG:')));
+check('system prompt 禁止回傳熱量', lastCall.body.systemInstruction.parts[0].text.includes('Do NOT return calories'));
+check('要求一道菜一筆', lastCall.body.systemInstruction.parts[0].text.includes('FOUR entries'));
+check('temperature 0', lastCall.body.generationConfig.temperature === 0);
+check('要求 JSON 輸出', lastCall.body.generationConfig.responseMimeType === 'application/json');
+check('API key 走標頭不走網址', lastCall.init.headers['x-goog-api-key'] === 'gem-key' && !lastCall.url.includes('gem-key'));
+check('回報 token 用量', r.json.usage?.input === 2100 && r.json.usage?.output === 180);
+check('回報 provider/model', r.json.model === 'gemini/gemini-2.5-flash', r.json.model);
+check('回應不快取', r.headers.get('cache-control') === 'no-store');
+
+console.log('\n=== 正常路徑（Anthropic）===');
+nextReply = () => reply(200, {
+  content: [{ text: DISHES }],
+  usage: { input_tokens: 2000, output_tokens: 150 },
+})();
+r = await call({ image: IMG, catalog: ['滷肉飯'] }, { env: { ...ENV, ANTHROPIC_API_KEY: 'ant-key' } });
+check('自動選用 anthropic', r.json.model === 'anthropic/claude-sonnet-4-5', r.json.model);
+check('帶 anthropic-version 標頭', lastCall.init.headers['anthropic-version'] === '2023-06-01');
+check('圖片用 base64 source', lastCall.body.messages[0].content[0].source.data === IMG);
+
+console.log('\n=== 模型輸出雜訊 ===');
+nextReply = geminiSays('```json\n' + DISHES + '\n```');
+r = await call({ image: IMG });
+check('```json 圍欄仍能解析', r.status === 200 && r.json.dishes.length === 3);
+nextReply = geminiSays('當然可以！\n' + DISHES + '\n希望有幫助');
+r = await call({ image: IMG });
+check('前後夾雜文字仍能解析', r.status === 200 && r.json.dishes.length === 3);
+nextReply = geminiSays('我沒辦法處理這張圖');
+r = await call({ image: IMG });
+check('完全沒有 JSON -> 502 且附原文', r.status === 502 && !!r.json.raw, JSON.stringify(r.json));
+
+console.log('\n=== 欄位被亂填 ===');
+nextReply = geminiSays('{"dishes":[{"name":"X","container":"太空船","fill":"爆滿","servings":"很多"}]}');
+r = await call({ image: IMG });
+check('非法 container -> null', r.json.dishes[0].container === null);
+check('非法 fill -> null', r.json.dishes[0].fill === null);
+check('非數字 servings -> 1', r.json.dishes[0].servings === 1);
+nextReply = geminiSays('{"dishes":[{"name":"X","servings":9999}]}');
+r = await call({ image: IMG });
+check('servings 夾到 20', (await (async () => r.json.dishes[0].servings)()) === 20);
+
+console.log('\n=== 供應商錯誤不可偽裝成使用者 token 錯誤 ===');
+nextReply = reply(401, { error: { message: 'invalid api key' } });
+r = await call({ image: IMG });
+check('供應商 401 -> 回 502 而非 401', r.status === 502, `得到 ${r.status}`);
+check('訊息指明是伺服器的 key', /API key/.test(r.json.error || ''), r.json.error);
+nextReply = reply(429, { error: { message: 'rate limited' } });
+r = await call({ image: IMG });
+check('供應商 429 原樣傳遞', r.status === 429, `得到 ${r.status}`);
+
+console.log('\n=== 沒有設定金鑰 ===');
+r = await call({ image: IMG }, { env: { APP_TOKEN: 'secret-token' } });
+check('缺金鑰 -> 500 且說明怎麼設', r.status === 500 && /wrangler secret put/.test(r.json.error || ''), JSON.stringify(r.json));
+
+console.log(`\n通過 ${ok} 項，失敗 ${bad} 項`);
+process.exit(bad ? 1 : 0);
