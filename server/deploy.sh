@@ -38,28 +38,48 @@ echo "   身分 $ARN"
 echo "   區域 $REGION"
 
 say "2. 找一個這個帳號可用的視覺模型"
-MODELS=$(aws bedrock list-foundation-models --region "$REGION" --output json 2>&1) \
+MODELS_FILE=$(mktemp)
+aws bedrock list-foundation-models --region "$REGION" --output json >"$MODELS_FILE" 2>&1 \
   || die "無法列出 Bedrock 模型。這個帳號可能沒有 bedrock:ListFoundationModels 權限，或該區域沒有 Bedrock。
-$MODELS"
+$(cat "$MODELS_FILE")"
+PROFILES_FILE=$(mktemp)
+aws bedrock list-inference-profiles --region "$REGION" --output json >"$PROFILES_FILE" 2>/dev/null || echo '{}' >"$PROFILES_FILE"
+
 if [ -z "$MODEL_ID" ]; then
-  MODEL_ID=$(printf '%s' "$MODELS" | python3 - <<'PY'
+  # NOTE: the program comes from the heredoc, so the DATA has to arrive by argv.
+  # Piping into `python3 -` while also using a heredoc silently loses the pipe,
+  # because the heredoc is what stdin becomes.
+  MODEL_ID=$(python3 - "$MODELS_FILE" "$PROFILES_FILE" <<'PY'
 import json, sys
-data = json.load(sys.stdin)["modelSummaries"]
-# Prefer a current Claude with image input; fall back to any vision model.
-vision = [m for m in data
+
+models = json.load(open(sys.argv[1]))["modelSummaries"]
+try:
+    profiles = {p["inferenceProfileId"]
+                for p in json.load(open(sys.argv[2])).get("inferenceProfileSummaries", [])}
+except Exception:
+    profiles = set()
+
+vision = [m for m in models
           if "IMAGE" in m.get("inputModalities", [])
           and "TEXT" in m.get("outputModalities", [])
           and m.get("modelLifecycle", {}).get("status") == "ACTIVE"]
+
 def rank(m):
     i = m["modelId"]
-    return (
-        0 if "anthropic.claude" in i and "sonnet" in i else
-        1 if "anthropic.claude" in i else
-        2 if "amazon.nova" in i else 3,
-        i,
-    )
+    fam = (0 if ("anthropic.claude" in i and "sonnet" in i) else
+           1 if ("anthropic.claude" in i and "haiku" in i) else
+           2 if "anthropic.claude" in i else
+           3 if "amazon.nova-pro" in i else
+           4 if "amazon.nova" in i else 5)
+    # Newer Claude releases are frequently on-demand-disabled and reachable only
+    # through a cross-region inference profile, so prefer an id that has one.
+    return (fam, 0 if f"us.{i}" in profiles else 1, i)
+
 vision.sort(key=rank)
-print(vision[0]["modelId"] if vision else "")
+if not vision:
+    print(""); raise SystemExit
+best = vision[0]["modelId"]
+print(f"us.{best}" if f"us.{best}" in profiles else best)
 PY
   )
   [ -n "$MODEL_ID" ] || die "這個區域沒有任何支援圖片輸入的 Bedrock 模型。換一個區域（AWS_REGION=us-west-2 ./deploy.sh）或自己指定 KCAL_MODEL_ID。"
@@ -67,6 +87,7 @@ PY
 else
   echo "   指定使用 $MODEL_ID"
 fi
+rm -f "$MODELS_FILE" "$PROFILES_FILE"
 echo "   注意：列得出來不等於開通了。若部署後回 403，到 Bedrock 主控台的 Model access 開通該模型。"
 
 # --------------------------------------------------------------------- role --

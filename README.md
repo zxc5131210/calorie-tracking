@@ -70,7 +70,8 @@ SigLIP 零樣本是**每個候選標籤都要跑一次文字編碼**（影像編
 
 **本機（預設，離線可用）** — 見下表。照片與推論都留在瀏覽器裡。
 
-**雲端（選配）** — `server/` 裡的 Lambda 代理接 Bedrock 視覺模型，部署在你自己的 AWS。
+**雲端（選配）** — `server/cloudflare/` 的 Worker 接 Gemini 或 Anthropic 的視覺模型（`server/` 下另有
+等價的 AWS Lambda + Bedrock 版本，但在手上的 AWS 帳號被組織 SCP 擋死）。
 辨識品質跳級（一次列出整桌的菜），但**照片會離開裝置**。金鑰留在 Lambda，前端只存一組
 你自己輸入的 token。詳見 `server/README.md`。
 

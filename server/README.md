@@ -1,6 +1,30 @@
 # 雲端辨識代理
 
-把食物辨識從瀏覽器內的 SigLIP 換成 Bedrock 上的視覺模型。部署在**你自己的 AWS 帳號**。
+把食物辨識從瀏覽器內的 SigLIP 換成雲端視覺模型。**兩個實作，請求與回應格式相同，前端不用改任何東西。**
+
+| 路線 | 位置 | 狀態 |
+|---|---|---|
+| **`cloudflare/`** | Cloudflare Worker + Gemini 或 Anthropic | **建議用這個** |
+| `handler.py` + `deploy.sh` | AWS Lambda + Bedrock | 在手上的 AWS 帳號被組織政策擋死 |
+
+## AWS 那條路為什麼不能用
+
+在 `609826415497`（Jabil lab 帳號）實測，**兩層獨立的明示拒絕**：
+
+```
+lambda:CreateFunction   explicitDeny（permission set / SCP）
+bedrock:InvokeModel     explicitDeny（org SCP p-1r57q7rf）
+```
+
+兩個都是公司範圍的刻意控制，沒有繞法，就算有也不該繞。`deploy.sh` 本身是好的 —— 在一個權限正常的帳號（例如個人帳號）上 `AWS_PROFILE=<名稱> ./deploy.sh` 可以直接跑。
+
+> `aws iam simulate-principal-policy` 一度回報 `bedrock:InvokeModel` 是 **allowed**，那是偽陽性：它不完整評估 SCP。實際呼叫才看到真相。
+
+---
+
+## AWS Lambda 版（`deploy.sh`）
+
+部署在**你自己的 AWS 帳號**。
 
 ## 為什麼需要後端
 

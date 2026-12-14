@@ -63,6 +63,12 @@ jobs:
           bash -n server/destroy.sh && echo 'ok  server/destroy.sh'
           python3 server/test_handler.py
 
+      - name: Sanity check — the Cloudflare Worker and its tests
+        run: |
+          set -euo pipefail
+          node --check server/cloudflare/worker.js && echo 'ok  server/cloudflare/worker.js'
+          node server/cloudflare/test_worker.mjs
+
       - uses: actions/configure-pages@v5
 
       # deploy-pages@v4 could not see the artifact that upload-pages-artifact@v3

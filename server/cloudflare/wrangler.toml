@@ -1,0 +1,27 @@
+name = "kcal-vision-proxy"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Keep the free plan's limits in mind rather than discovering them in production:
+# 100k requests/day and 10 ms CPU each. This worker forwards the base64 image
+# without decoding it, so almost all of its wall time is waiting on the provider,
+# which does not count against the CPU budget.
+
+[observability]
+enabled = true
+
+[vars]
+# Lock CORS to the deployed site. "*" would let any page spend the API key via a
+# victim's token, so it is not the default even though it is convenient.
+ALLOWED_ORIGIN = "https://zxc5131210.github.io"
+
+# Which provider to use. Leave unset to auto-select: ANTHROPIC_API_KEY if
+# present, otherwise GEMINI_API_KEY.
+# PROVIDER = "gemini"
+
+# Override the model. Defaults: gemini-2.5-flash / claude-sonnet-4-5
+# MODEL = "gemini-2.5-flash"
+
+# Secrets are NOT set here -- they would end up in git. Set them with:
+#   npx wrangler secret put APP_TOKEN
+#   npx wrangler secret put GEMINI_API_KEY        # or ANTHROPIC_API_KEY
