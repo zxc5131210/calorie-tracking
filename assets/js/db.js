@@ -240,6 +240,19 @@ export async function getPhoto(id) {
   return rec ? rec.blob : null;
 }
 
+/**
+ * Which records have a photo on THIS device.
+ *
+ * One getAllKeys instead of a getPhoto per row: the log renders every entry for
+ * the current filter, and asking the store separately for each would be a
+ * transaction per row to answer a question about which ones are even worth
+ * loading. Blobs are then fetched only for the rows that have one.
+ */
+export async function photoIds() {
+  const t = await tx(['photos'], 'readonly');
+  return new Set(await reqp(t.objectStore('photos').getAllKeys()));
+}
+
 export async function countEntries() {
   if (isCloud()) {
     const { fs, store } = await firestore();
