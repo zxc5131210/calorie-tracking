@@ -55,6 +55,14 @@ jobs:
           node -e "JSON.parse(require('fs').readFileSync('data/foods.json','utf8'));console.log('ok  data/foods.json')"
           node -e "JSON.parse(require('fs').readFileSync('app.webmanifest','utf8'));console.log('ok  app.webmanifest')"
 
+      - name: Sanity check — the Lambda proxy parses and its tests pass
+        run: |
+          set -euo pipefail
+          python3 -c "import ast;ast.parse(open('server/handler.py').read());print('ok  server/handler.py')"
+          bash -n server/deploy.sh  && echo 'ok  server/deploy.sh'
+          bash -n server/destroy.sh && echo 'ok  server/destroy.sh'
+          python3 server/test_handler.py
+
       - uses: actions/configure-pages@v5
 
       # deploy-pages@v4 could not see the artifact that upload-pages-artifact@v3
