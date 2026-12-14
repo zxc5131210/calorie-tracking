@@ -126,13 +126,16 @@
 
     <div class="card">
       <div class="dropzone" data-bind="dropzone" tabindex="0">
-        <input type="file" accept="image/*" capture="environment" hidden data-bind="fileInput">
+        <!-- No `capture` attribute: on mobile it forces the camera and skips the
+             photo library entirely. Picking an existing photo goes through this
+             input; the live camera has its own button below. -->
+        <input type="file" accept="image/*" hidden data-bind="fileInput">
         <div class="dropzone-inner">
           <div class="dz-ico">⌾</div>
           <strong>拍照或選擇食物照片</strong>
           <small class="muted">建議從斜上方 45° 拍，並讓碗盤邊緣完整入鏡 — 分量估算靠容器當比例尺</small>
           <div class="dz-btns">
-            <button class="btn btn-primary" data-act="pick">選擇照片</button>
+            <button class="btn btn-primary" data-act="pick">從圖庫選擇</button>
             <button class="btn btn-ghost" data-act="camera">開啟相機</button>
           </div>
         </div>
@@ -215,9 +218,14 @@
       <div class="form-grid" data-bind="moneyForm"></div>
     </div>
 
-    <div class="card">
-      <div class="card-head"><h2>模型與隱私</h2></div>
-      <div class="engine-grid" data-bind="engineGrid2"></div>
+    <div class="card engine-card">
+      <div class="card-head"><h2>模型與隱私</h2><span class="chip" data-bind="engineChip">尚未載入</span></div>
+      <div class="engine-grid" data-bind="engineGrid"></div>
+      <div class="engine-progress" data-bind="engineProgress" hidden>
+        <div class="bar"><i></i></div>
+        <small class="muted"></small>
+      </div>
+      <p class="hint" data-bind="engineHint"></p>
       <p class="hint">模型權重由 Hugging Face CDN 下載一次後存進瀏覽器快取，之後離線也能用。照片、推論與所有紀錄都只存在本機 IndexedDB。</p>
       <div class="row-btns">
         <button class="btn btn-ghost" data-act="clear-model-cache">清除模型快取</button>
