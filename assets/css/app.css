@@ -109,7 +109,7 @@ input,select,textarea{font-family:inherit;font-size:1rem;color:inherit}
   font-size:.74rem;color:var(--text-dim);white-space:nowrap;
 }
 .engine-pill .dot{width:7px;height:7px;border-radius:50%;background:var(--text-faint);flex:none}
-.engine-pill[data-state="loading"] .dot{background:var(--warn);animation:pulse 1.1s infinite}
+.engine-pill[data-state="busy"] .dot{background:var(--warn);animation:pulse 1.1s infinite}
 .engine-pill[data-state="ready"] .dot{background:var(--accent);box-shadow:0 0 8px var(--accent)}
 .engine-pill[data-state="error"] .dot{background:var(--danger)}
 @keyframes pulse{50%{opacity:.25}}
@@ -245,27 +245,6 @@ input[type="time"].input,input[type="date"].input,input[type="datetime-local"].i
 .seg button.is-active{background:var(--surface-2);color:var(--text);box-shadow:var(--shadow)}
 
 /* ---------- engine selector ---------- */
-.engine-grid{display:grid;grid-template-columns:1fr;gap:10px}
-.engine-opt{
-  display:flex;gap:12px;align-items:flex-start;padding:13px 15px;
-  border-radius:var(--r-md);border:1px solid var(--stroke);background:var(--surface-2);
-  transition:.18s var(--ease);text-align:left;width:100%;
-}
-.engine-opt:hover{border-color:var(--stroke-strong)}
-.engine-opt.is-active{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 9%,var(--surface-2))}
-.engine-opt .eo-radio{
-  width:17px;height:17px;border-radius:50%;border:2px solid var(--stroke-strong);flex:none;margin-top:3px;
-}
-.engine-opt.is-active .eo-radio{border-color:var(--accent);background:radial-gradient(circle,var(--accent) 45%,transparent 48%)}
-.engine-opt .eo-body{display:flex;flex-direction:column;gap:3px;min-width:0}
-.engine-opt .eo-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-weight:700;font-size:.92rem}
-.engine-opt .eo-desc{font-size:.78rem;color:var(--text-dim);line-height:1.5}
-.engine-opt .eo-meta{font-size:.72rem;color:var(--text-faint);font-family:var(--mono)}
-.badge{font-size:.64rem;padding:2px 7px;border-radius:var(--r-pill);font-weight:700;letter-spacing:.04em}
-.badge.rec{background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--accent)}
-.badge.gpu{background:color-mix(in srgb,var(--accent-3) 20%,transparent);color:var(--accent-3)}
-.badge.base{background:color-mix(in srgb,var(--accent-2) 20%,transparent);color:var(--accent-2)}
-.engine-progress{margin-top:12px;display:flex;flex-direction:column;gap:6px}
 
 /* ---------- dropzone / camera ---------- */
 .dropzone{
@@ -441,7 +420,6 @@ details.custom-food[open]>summary{margin-bottom:12px}
 @media (min-width:760px){
   .grid-2{grid-template-columns:1.05fr 1fr}
   .quick-row{grid-template-columns:repeat(3,1fr)}
-  .engine-grid{grid-template-columns:repeat(3,1fr)}
   h1{font-size:2rem}
   .view{padding:26px}
   .page{gap:18px}

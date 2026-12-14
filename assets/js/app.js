@@ -4,7 +4,7 @@
 
 import * as db from './db.js';
 import * as N from './nutrition.js';
-import { ENGINES, initEngine, analyzePhoto, scanDishes, analyzeRemote, setCloud, cloudReady, onVision, visionState, clearModelCache, runSelftest, matchFood } from './vision.js';
+import { analyzeRemote, pingCloud, setCloud, cloudReady, cloudSource, cloudEndpoint, matchFood } from './vision.js';
 import { barChart, stackedBar, rankList, emptyBox, ringDash } from './charts.js';
 
 /* ------------------------------ utilities ------------------------------ */
@@ -13,29 +13,21 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const bindsOf = (root) => Object.fromEntries($$('[data-bind]', root).map((el) => [el.dataset.bind, el]));
-/**
- * The in-flight load marker lives in localStorage, not IndexedDB, specifically
- * because it has to be written and cleared SYNCHRONOUSLY. Clearing it happens on
- * pagehide, where an async IndexedDB transaction can easily not commit before
- * the page is gone -- which made every ordinary "user switched away mid-download"
- * look like a crash.
- */
-const ATTEMPT_KEY = 'kcal.engineAttempt';
-const CRASHES_KEY = 'kcal.engineCrashes';
-const markAttempt = (engineId) => {
-  try { localStorage.setItem(ATTEMPT_KEY, JSON.stringify({ engineId, ts: Date.now() })); } catch { /* private mode */ }
-};
-const clearAttempt = () => { try { localStorage.removeItem(ATTEMPT_KEY); } catch { /* ignore */ } };
-const readAttempt = () => {
-  try { return JSON.parse(localStorage.getItem(ATTEMPT_KEY) || 'null'); } catch { return null; }
-};
-const readCrashes = () => Number(localStorage.getItem(CRASHES_KEY) || 0) || 0;
-const writeCrashes = (n) => { try { localStorage.setItem(CRASHES_KEY, String(n)); } catch { /* ignore */ } };
-
 const startOfDay = (d = new Date()) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x.getTime(); };
 const dayKey = (ts) => new Date(ts).toLocaleDateString('sv-SE'); // YYYY-MM-DD
 const fmtMoney = (n) => `${S.profile.currency}${Math.round(n).toLocaleString('zh-TW')}`;
 const fmtTime = (ts) => new Date(ts).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
+
+/**
+ * The header pill. With recognition remote there is no download to report, so
+ * it shows whether the app can reach the service and what it is doing now.
+ */
+function setPill(state, text) {
+  const pill = $('#engine-pill'), label = $('#engine-label');
+  if (!pill || !label) return;
+  pill.dataset.state = state;
+  label.textContent = text;
+}
 
 function toast(msg, kind = '') {
   const host = $('#toasts');
@@ -64,50 +56,19 @@ const closeSheet = () => { $('#sheet-root').hidden = true; $('#sheet-body').inne
 const S = {
   route: 'today',
   profile: { ...N.DEFAULT_PROFILE },
-  engineId: 'none',
-  engineCached: null,   // tier whose weights are known to be in Cache Storage
-  engineCrash: null,    // {engineId, count} when a previous load never returned
-  engineError: null,    // last engine error, kept visible instead of only in a toast
-  engineCrashes: 0,     // how many loads have been killed outright
   entries: [],
   statsRange: 30,
   logFilter: 'all',
   logQuery: '',
-  progress: null,   // last download-progress event, so the bar survives navigation
   scan: { blob: null, url: null, items: [], meta: null, busy: false, stream: null },
 };
 
 async function loadState() {
   S.profile = { ...N.DEFAULT_PROFILE, ...(await db.getKV('profile', {})) };
-  S.engineId = await db.getKV('engineId', 'none');
-  S.engineCached = await db.getKV('engineCached', null);
   N.setRecogniseScope(await db.getKV('recogniseScope', 'core'));
-  // Persisted so it survives every reload -- this is the "permanent login".
+  // An override saved here wins over the token baked in at build time.
   setCloud(await db.getKV('cloud', {}));
 
-  // An attempt marker still present means the previous load never returned --
-  // the page died while the runtime was allocating the model. Do not auto-retry.
-  // A marker found HERE means the previous load never returned and the page did
-  // not get the chance to clear it -- so this boot follows a kill, not a normal
-  // navigation (pagehide clears it on the way out, see below).
-  //
-  // Earlier this also resurrected the banner on every later boot while
-  // engineCrashes stayed above zero, which left the app permanently refusing to
-  // load with nothing but '上次載入中斷' on screen. The count is now only used
-  // for the wording and for giving up on auto-load after repeated kills.
-  const attempt = readAttempt();
-  S.engineCrashes = readCrashes();
-  if (attempt?.engineId) {
-    S.engineCrashes += 1;
-    writeCrashes(S.engineCrashes);
-    clearAttempt();
-    S.engineCrash = { engineId: attempt.engineId, count: S.engineCrashes };
-    // A tier that just killed the page should not be the one we come back to.
-    if (attempt.engineId !== 'none') {
-      S.engineId = 'none';
-      await db.setKV('engineId', 'none');
-    }
-  }
   N.setCustomFoods(await db.getKV('customFoods', []));
   const theme = await db.getKV('theme', 'dark');
   document.body.dataset.theme = theme;
@@ -278,12 +239,6 @@ function wireEntryList(el) {
 /* ------------------------------- scan page ----------------------------- */
 
 RENDERERS.scan = (b, root) => {
-  renderEngineGrid(b.engineGrid);
-  paintEngineCard(b);
-  paintProgress(b);
-  // Entering the photo page is the clearest signal that the engine is wanted.
-  autoLoadEngine();
-
   const fileInput = b.fileInput;
   const dz = b.dropzone;
 
@@ -294,8 +249,6 @@ RENDERERS.scan = (b, root) => {
     if (act === 'camera-off') stopCamera(b);
     if (act === 'shutter') await shutter(b);
     if (act === 'reanalyze') await runAnalysis(b);
-    if (act === 'scan-dishes') await runDishScan(b);
-    if (act === 'cloud-analyze') await runCloudScan(b);
     if (act === 'add-item') addItemSheet(b);
     if (act === 'save-meal') await saveMealSheet();
   });
@@ -320,287 +273,6 @@ function showPreview(b) {
   b.preview.hidden = false;
   b.dropzone.classList.add('has-img');
   if (b.reanalyzeBtn) b.reanalyzeBtn.hidden = false;
-  if (b.scanBtn) b.scanBtn.hidden = false;
-  if (b.cloudBtn) b.cloudBtn.hidden = !cloudReady();
-}
-
-/**
- * Scan the photo as tiles so a tray of several dishes becomes several items.
- *
- * Separate from the normal pass on purpose: it runs the image encoder once per
- * tile, which is around 0.5 s each without WebGPU, against 0.5 s total for the
- * single-pass version. The whole-image pass genuinely cannot do this -- on a
- * real four-dish tray its best answer was 「其他／綜合餐點」, which is right and
- * useless.
- */
-async function runDishScan(b) {
-  if (!S.scan.blob) { toast('請先選一張照片', 'err'); return; }
-  if (!visionState().ready) { toast('模型尚未載入', 'err'); return; }
-  const bb = bindsOf($('#view'));
-  bb.resultCard.hidden = false;
-  bb.candidates.innerHTML = `<div class="empty"><span class="e-ico">◌</span>逐區掃描中…沒有 WebGPU 的裝置約需 5 秒</div>`;
-  bb.portion.innerHTML = ''; bb.totals.innerHTML = '';
-  try {
-    const { dishes, meta } = await scanDishes(S.scan.blob);
-    if (!dishes.length) {
-      bb.candidates.innerHTML = emptyBox('每個區域都被判定為非食物，試試拍近一點', '⚠');
-      return;
-    }
-    S.scan.items = dishes.map((d) => ({
-      food: d.food,
-      score: d.score,
-      region: d.region,
-      portion: {
-        container: N.reconcileContainer(d.food, d.container?.id) || N.defaultPortion(d.food).container,
-        fill: d.fill?.id || N.defaultPortion(d.food).fill,
-        servings: 1,
-      },
-      alternatives: d.alternatives,
-    }));
-    S.scan.meta = {
-      ms: meta.ms,
-      device: visionState().device,
-      engine: `siglip · ${meta.grid}×${meta.grid} 逐區掃描`,
-      scanNote: `${meta.regions} 個區域中，${meta.foodRegions} 個有食物、${meta.rejected} 個判定為非食物（牆面、桌面等），列出 ${dishes.length} 道。`
-        + '品項常有偏差（炒高麗菜可能被讀成泡菜），每一項下拉選單最上面就是該區域的前三名候選，可直接改。'
-        + '相鄰區域有時會把同一道菜報兩次 —— 這是刻意保守的取捨，寧可多列讓你按 ✕ 刪掉，也不要漏掉一整道菜。',
-    };
-    renderResults(bindsOf($('#view')));
-  } catch (e) {
-    bb.candidates.innerHTML = emptyBox(`掃描失敗：${e.message}`, '⚠');
-  }
-}
-
-function renderEngineGrid(el) {
-  if (!el) return;
-  el.innerHTML = ENGINES.map((e) => `
-    <button class="engine-opt ${e.id === S.engineId ? 'is-active' : ''}" data-engine="${e.id}">
-      <span class="eo-radio"></span>
-      <span class="eo-body">
-        <span class="eo-title">${esc(e.name)} <span class="badge ${e.badge}">${e.badge === 'rec' ? '建議' : e.badge === 'gpu' ? 'WebGPU' : '必備'}</span></span>
-        <span class="eo-desc">${esc(e.desc)}</span>
-        <span class="eo-meta">${esc(e.size)}${e.vlmId ? ` · ${esc(e.vlmId.split('/').pop())}` : ''}</span>
-        ${tierTooBig(e) ? `<span class="eo-meta" style="color:var(--danger)">⚠ 這台裝置記憶體約 ${navigator.deviceMemory} GB，這一檔需要 ${e.needGB} GB 以上，載入可能讓分頁被回收</span>` : ''}
-      </span>
-    </button>`).join('');
-  el.onclick = (ev) => {
-    const id = ev.target.closest('[data-engine]')?.dataset.engine;
-    if (!id || id === S.engineId) return;
-    // Paint first, persist second. The selection has to land in the DOM in the
-    // same tick as the tap -- awaiting IndexedDB before touching the DOM makes
-    // the UI lag behind the tap for as long as the write takes.
-    S.engineId = id;
-    S.engineCrash = null;   // an explicit tap is consent to try again
-    db.setKV('engineCrashes', 0).catch(() => {});
-    $$('.engine-opt', el).forEach((o) => o.classList.toggle('is-active', o.dataset.engine === id));
-    loadEngine();
-    db.setKV('engineId', id).catch((e) => toast(`選擇無法保存：${e.message}`, 'err'));
-  };
-}
-
-/**
- * Chip + hint for the model card. Must be re-run on every engine state change,
- * not just at page render -- the engine finishes downloading long after the
- * page was drawn, and before this was wired to the event stream the card sat on
- * "尚未載入" until you navigated away and back.
- */
-function paintEngineCard(b) {
-  const vs = visionState();
-  if (!b || !b.engineChip) return;
-  const nameOf = (id) => ENGINES.find((e) => e.id === id)?.name || '—';
-  const chosen = ENGINES.find((e) => e.id === S.engineId) || ENGINES[0];
-  const pending = vs.pendingEngineId ? ENGINES.find((e) => e.id === vs.pendingEngineId) : null;
-
-  if (vs.loading && vs.ready) {
-    // An engine is already usable; this is a background upgrade.
-    b.engineChip.textContent = `可用（${nameOf(vs.activeEngineId)}）· 下載「${pending?.name ?? chosen.name}」中`;
-    b.engineChip.className = 'chip warn';
-  } else if (vs.loading) {
-    b.engineChip.textContent = `載入「${pending?.name ?? chosen.name}」中…`;
-    b.engineChip.className = 'chip warn';
-  } else if (vs.ready) {
-    b.engineChip.textContent = `已就緒 · ${vs.device === 'webgpu' ? 'WebGPU' : 'WASM (CPU)'}`;
-    b.engineChip.className = 'chip ok';
-  } else {
-    b.engineChip.textContent = '尚未載入';
-    b.engineChip.className = 'chip';
-  }
-
-  if (!b.engineHint) return;
-
-  if (S.engineCrash && !vs.ready && !vs.loading) {
-    const crashed = ENGINES.find((e) => e.id === S.engineCrash.engineId);
-    b.engineChip.textContent = '上次載入中斷';
-    b.engineChip.className = 'chip warn';
-    b.engineHint.innerHTML =
-      `上次載入 <b>${esc(crashed?.name ?? S.engineCrash.engineId)}</b> 時被中斷`
-      + `（累計 ${S.engineCrash.count} 次）—— 這次開機時發現上一輪的載入紀錄還留著，代表它沒有正常結束。`
-      + '<br>模型是在下載結束、建立推論 session 的那一刻才整個進記憶體，記憶體不足的裝置會剛好在那裡被回收，'
-      + '而且這種回收不會留下任何錯誤訊息。所以這次不自動重試，免得一直重載。'
-      + (S.engineId === 'none' && S.engineCrash.engineId !== 'none'
-        ? '<br>已幫你切回最省記憶體的<b>基礎</b>檔位。' : '')
-      + '<br><button class="btn btn-sm btn-primary" data-load-engine style="margin-top:8px">載入「'
-      + esc((ENGINES.find((e) => e.id === S.engineId) || ENGINES[0]).name) + '」</button>'
-      + ' <button class="btn btn-sm btn-ghost" data-act="selftest" style="margin-top:8px">連線自我檢測</button>';
-    b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', async () => {
-      S.engineCrash = null;
-      loadEngine();
-    });
-    b.engineHint.querySelector('[data-act="selftest"]')?.addEventListener('click', () => {
-      toast('檢測中…結果顯示在設定頁');
-      runSelftest();
-    });
-    return;
-  }
-
-  if (vs.loading) {
-    b.engineHint.innerHTML = `正在背景下載 <b>${esc(pending?.name ?? chosen.name)}</b>（${esc(pending?.size ?? chosen.size)}）。`
-      + '切到別的頁面不會中斷，已下載完成的檔案也會留在快取，中途離開下次接續。'
-      + (vs.ready ? `目前仍可用 <b>${esc(nameOf(vs.activeEngineId))}</b> 辨識。` : '');
-  } else if (vs.ready) {
-    b.engineHint.innerHTML = `目前引擎：<b>${esc(nameOf(vs.activeEngineId))}</b>${vs.vlm ? `（含 ${esc(vs.vlm.split('/').pop())}）` : ''}。`
-      + (vs.device === 'wasm' ? '這台裝置沒有 WebGPU，改用 CPU 推論，速度會慢不少。' : '')
-      + (S.engineId !== vs.activeEngineId ? ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入已選的檔位</button>' : '');
-  } else {
-    const conn = navigator.connection;
-    const metered = !!(conn && (conn.saveData || /^((slow-)?2g|3g)$/.test(conn.effectiveType || '')));
-    b.engineHint.innerHTML = `已選擇 <b>${esc(chosen.name)}</b>（${esc(chosen.size)}）。權重下載一次後會留在瀏覽器快取、離線可用。`
-      + (metered ? '<br>這個連線被回報為計量／省流量，所以沒有自動開始下載。' : '')
-      + (S.engineError ? `<br><b style="color:var(--danger)">上次失敗：${esc(S.engineError)}</b>` : '')
-      + ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入模型</button>'
-      + ' <button class="btn btn-sm btn-ghost" data-act="selftest" style="margin-left:6px">連線自我檢測</button>';
-  }
-  b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', loadEngine);
-  b.engineHint.querySelector('[data-act="selftest"]')?.addEventListener('click', () => {
-    if (b.selftestOut) b.selftestOut.innerHTML = '<p class="hint">檢測中…（最多約 20 秒）</p>';
-    else toast('檢測中…結果會顯示在設定頁');
-    runSelftest();
-  });
-}
-
-const fmtMB = (bytes) => `${(bytes / 1048576).toFixed(bytes > 104857600 ? 0 : 1)} MB`;
-
-/**
- * Render the worker's dependency check.
- *
- * This exists because the engine failing is not observable from here: the
- * library CDN, the weight host, WebGPU and Cache Storage are four independent
- * things that all look like "no model will load", and only the device that
- * fails can tell them apart. The output is meant to be screenshotted and sent.
- */
-function renderSelftest(m, b) {
-  const box = b?.selftestOut;
-  if (!box) return;
-  const row = (s) => {
-    const mark = s.ok ? '✓' : (s.soft ? '—' : '✗');
-    const colour = s.ok ? 'var(--accent)' : (s.soft ? 'var(--text-faint)' : 'var(--danger)');
-    const tail = [
-      s.status ? `HTTP ${s.status}` : '',
-      s.ms != null ? `${s.ms} ms` : '',
-      s.error ? esc(s.error) : '',
-    ].filter(Boolean).join(' · ');
-    return `<div class="entry" style="align-items:flex-start">
-      <div class="entry-thumb" style="color:${colour};font-weight:900">${mark}</div>
-      <div class="entry-main">
-        <b>${esc(s.name)}</b>
-        <small>${esc(s.detail || '')}${tail ? ` · ${tail}` : ''}</small>
-      </div>
-    </div>`;
-  };
-  const hardFails = m.steps.filter((s) => !s.ok && !s.soft);
-  box.innerHTML = `<div class="entry-list" style="margin-top:12px">${m.steps.map(row).join('')}</div>`
-    + `<p class="hint">${hardFails.length
-      ? `<b style="color:var(--danger)">${hardFails.length} 項失敗：${hardFails.map((s) => esc(s.name + (s.detail ? ` (${s.detail})` : ''))).join('、')}</b>`
-        + '<br>把這張畫面截圖給我，我就能知道是哪一段斷掉。'
-      : '全部通過。若模型仍載入不了，問題在下載過程而非連線本身，請貼出載入時顯示的錯誤訊息。'}</p>`;
-  toast(hardFails.length ? `自我檢測：${hardFails.length} 項失敗` : '自我檢測：全部通過', hardFails.length ? 'err' : 'ok');
-}
-
-/** Paint the download bar from the last progress event seen. */
-function paintProgress(b) {
-  const box = b?.engineProgress;
-  if (!box) return;
-  const p = S.progress;
-  if (!p) { box.hidden = true; return; }
-  box.hidden = false;
-  box.querySelector('i').style.width = `${Math.max(2, p.pct || 0)}%`;
-  // The step counter matters: a two-part load restarts the bar at the boundary,
-  // and without "1/2" / "2/2" that reads as the bar jumping around at random.
-  const step = p.steps > 1 ? `步驟 ${p.step}/${p.steps} · ` : '';
-  const what = p.model
-    || ({ vlm: '進階模型', text: '標籤編碼器', embed: '編碼標籤文字', base: '影像編碼器' }[p.phase] || '模型');
-  const pct = p.pct == null ? '' : ` ${Math.round(p.pct)}%`;
-  const bytes = p.total ? ` · ${fmtMB(p.loaded)} / ${fmtMB(p.total)}` : '';
-  const files = p.files ? ` · 檔案 ${p.done}/${p.files}` : '';
-  box.querySelector('small').textContent = `${step}${what}${pct}${bytes}${files}`;
-}
-
-/**
- * Load the chosen tier, with a crash-loop breaker around it.
- *
- * ONNX Runtime materialises the whole model when it creates the session, which
- * is at the END of the download -- so peak memory lands exactly on "finished
- * loading". iOS evicts the tab at that peak and reloads it, and once auto-load
- * existed, the reload started the same load again and hit the same peak: a
- * one-off crash became an endless reload loop.
- *
- * So an attempt marker is written (and awaited, so it is durable) BEFORE the
- * heavy work and cleared on success. A marker still present at boot means the
- * previous attempt never returned -- the page died mid-load -- and auto-load
- * stays off until the user asks for it explicitly.
- */
-async function loadEngine() {
-  markAttempt(S.engineId);
-  try {
-    await initEngine(S.engineId);
-    S.engineCached = S.engineId;
-    S.engineCrash = null;
-    S.engineCrashes = 0;
-    clearAttempt();
-    writeCrashes(0);
-    await db.setKV('engineCached', S.engineId).catch(() => {});
-    toast('模型已就緒', 'ok');
-    return true;
-  } catch (e) {
-    // A load that fails with an actual error is not a kill: it returned.
-    clearAttempt();
-    toast(e.message, 'err');
-    return false;
-  }
-}
-
-/**
- * Bring the chosen tier up without the user having to press anything.
- *
- * Refuses after a crash, refuses on a metered connection for a first download,
- * and refuses a tier this device does not have the memory for. Auto-starting
- * something that may kill the page is how the reload loop happened.
- */
-function autoLoadEngine() {
-  const vs = visionState();
-  if (vs.ready || vs.loading) return false;
-  if (S.engineCrash) return false;
-  const eng = ENGINES.find((e) => e.id === S.engineId) || ENGINES[0];
-  if (tierTooBig(eng)) return false;
-  const conn = navigator.connection;
-  const metered = !!(conn && (conn.saveData || /^((slow-)?2g|3g)$/.test(conn.effectiveType || '')));
-  if (S.engineCached !== S.engineId && metered) return false;
-  loadEngine();
-  return true;
-}
-
-/**
- * Whether this tier is beyond what the device can hold.
- *
- * navigator.deviceMemory is a coarse, rounded-down figure and Safari does not
- * expose it at all, so this can only catch the clear-cut cases. It is still
- * worth having: loading a 1.8 GB VLM on a 2 GB phone does not fail with an
- * error, it takes the whole tab down.
- */
-function tierTooBig(eng) {
-  const gb = navigator.deviceMemory;
-  if (!gb || !eng.needGB) return false;
-  return gb < eng.needGB;
 }
 
 /* --------------------------- photo -> analysis -------------------------- */
@@ -624,16 +296,6 @@ async function handlePhoto(file, b) {
   // back to an empty dropzone and has to pick the photo again.
   db.setKV('pendingScan', { blob, ts: Date.now() }).catch(() => {});
 
-  if (!visionState().ready) {
-    if (S.engineCrash) {
-      // Do not auto-load after a crash even here: the photo is saved, but
-      // retrying would just reload the page again. Let the card's buttons decide.
-      toast('上次載入模型時分頁被回收，請先在上方選擇引擎', 'err');
-      return;
-    }
-    toast('正在載入模型，完成後自動開始辨識');
-    if (!await loadEngine()) return;
-  }
   await runAnalysis(b);
 }
 
@@ -651,25 +313,57 @@ async function restorePendingScan() {
   } catch { return false; }
 }
 
+/**
+ * Recognise the photo.
+ *
+ * The model is asked only to name each dish and judge its container and fill.
+ * Grams still come from the container geometry and calories from foods.json, so
+ * the calibrated arithmetic is untouched -- a model that returned calories
+ * would be guessing at the one part of this app that is actually measured.
+ */
 async function runAnalysis(b) {
+  if (!S.scan.blob) { toast('請先選一張照片', 'err'); return; }
+  if (!cloudReady()) { toast('辨識服務尚未設定，請到設定頁填入 token', 'err'); return; }
   const bb = bindsOf($('#view'));
   bb.resultCard.hidden = false;
-  bb.candidates.innerHTML = `<div class="empty"><span class="e-ico">◌</span>辨識中…</div>`;
+  bb.candidates.innerHTML = `<div class="empty"><span class="e-ico">☁</span>辨識中…</div>`;
   bb.portion.innerHTML = ''; bb.totals.innerHTML = '';
+  setPill('busy', '辨識中…');
   try {
-    const out = await analyzePhoto(S.scan.blob);
-    S.scan.meta = out.meta;
-    const top = out.candidates[0];
-    if (!top) { bb.candidates.innerHTML = emptyBox('沒有辨識到食物，試試手動新增'); return; }
-    S.scan.items = [{
-      food: top.food,
-      score: top.score,
-      portion: { ...out.portion },
-      alternatives: out.candidates.slice(0, 6),
-    }];
+    const { dishes, unmatched, meta } = await analyzeRemote(S.scan.blob);
+    if (!dishes.length) {
+      setPill('ready', '就緒');
+      bb.candidates.innerHTML = emptyBox(
+        unmatched.length
+          ? `讀到「${unmatched.join('、')}」，但資料庫沒有對應品項。可以在「再加一項」裡自己新增。`
+          : '沒有辨識到食物，試試拍清楚一點或手動新增', '☁');
+      return;
+    }
+    S.scan.items = dishes.map((d) => ({
+      food: d.food,
+      score: 1,
+      remoteName: d.remoteName,
+      note: d.note,
+      portion: { container: d.container, fill: d.fill, servings: d.servings },
+      alternatives: [{ food: d.food, score: 1 }],
+    }));
+    const usage = meta.usage?.input ? `，用掉 ${meta.usage.input}+${meta.usage.output} tokens` : '';
+    const left = meta.remaining != null ? `今天還可以辨識 ${meta.remaining} 次。` : '';
+    S.scan.meta = {
+      ms: meta.ms,
+      device: '雲端',
+      engine: meta.model || 'cloud',
+      scanNote: `辨識出 ${dishes.length} 道菜${usage}。${left}`
+        + (unmatched.length ? `另外讀到「${unmatched.join('、')}」但資料庫沒有對應品項，沒有列入 —— 硬套相近品項會把錯的營養值算進去。` : '')
+        + '分量與熱量仍由本機的容器幾何與營養表計算，模型只負責認菜。'
+        + dishes.filter((d) => d.note).map((d) => `<br>· ${esc(d.food.zh)}：${esc(d.note)}`).join(''),
+    };
+    setPill('ready', '就緒');
     renderResults(bindsOf($('#view')));
   } catch (e) {
+    setPill('error', '辨識失敗');
     bb.candidates.innerHTML = emptyBox(`辨識失敗：${e.message}`, '⚠');
+    toast(`辨識失敗：${e.message}`, 'err');
   }
   void b;
 }
@@ -1154,46 +848,6 @@ function mountCustomFood(domId, onCreated) {
  * of the app is untouched and a remote outage degrades to the local engine
  * rather than to nothing.
  */
-async function runCloudScan(b) {
-  if (!S.scan.blob) { toast('請先選一張照片', 'err'); return; }
-  if (!cloudReady()) { toast('請先在設定頁填入端點與 token', 'err'); return; }
-  const bb = bindsOf($('#view'));
-  bb.resultCard.hidden = false;
-  bb.candidates.innerHTML = `<div class="empty"><span class="e-ico">☁</span>雲端辨識中…</div>`;
-  bb.portion.innerHTML = ''; bb.totals.innerHTML = '';
-  try {
-    const { dishes, unmatched, meta } = await analyzeRemote(S.scan.blob);
-    if (!dishes.length) {
-      bb.candidates.innerHTML = emptyBox(
-        unmatched.length
-          ? `雲端讀到「${unmatched.join('、')}」，但資料庫沒有對應品項。可以在「再加一項」裡自己新增。`
-          : '雲端沒有辨識到食物', '☁');
-      return;
-    }
-    S.scan.items = dishes.map((d) => ({
-      food: d.food,
-      score: 1,
-      remoteName: d.remoteName,
-      note: d.note,
-      portion: { container: d.container, fill: d.fill, servings: d.servings },
-      alternatives: [{ food: d.food, score: 1 }],
-    }));
-    const usage = meta.usage?.input ? `，用掉 ${meta.usage.input}+${meta.usage.output} tokens` : '';
-    S.scan.meta = {
-      ms: meta.ms,
-      device: '雲端',
-      engine: (meta.model || '').split('.').pop() || 'bedrock',
-      scanNote: `雲端辨識出 ${dishes.length} 道菜${usage}。`
-        + (unmatched.length ? `另外讀到「${unmatched.join('、')}」但資料庫沒有對應品項，沒有列入 —— 硬套相近品項會把錯的營養值算進去。` : '')
-        + '分量與熱量仍由本機的容器幾何與營養表計算，模型只負責認菜。'
-        + dishes.filter((d) => d.note).map((d) => `<br>· ${esc(d.food.zh)}：${esc(d.note)}`).join(''),
-    };
-    renderResults(bindsOf($('#view')));
-  } catch (e) {
-    bb.candidates.innerHTML = emptyBox(`雲端辨識失敗：${e.message}`, '⚠');
-    toast(`雲端失敗，可改用本機引擎：${e.message}`, 'err');
-  }
-}
 
 /* -------------------------- manual entry sheets ------------------------- */
 
@@ -1408,44 +1062,22 @@ RENDERERS.settings = (b, root) => {
     toast('已儲存設定', 'ok');
   });
 
-  renderEngineGrid(b.engineGrid);
-  paintEngineCard(b);
-  paintProgress(b);
-
-  const paintScope = () => {
-    const n = N.promptFoods().length, total = N.baseFoods().length;
-    b.scopeSelect.value = N.recogniseScope();
-    b.scopeHint.textContent =
-      `目前每張照片會比對 ${n} 個品項（資料庫共 ${total} 項，另有自訂品項可手動選）。`
-      + 'SigLIP 每個候選標籤都要跑一次文字編碼，所以這個數字直接決定辨識速度；'
-      + '沒有 WebGPU 的裝置退回單執行緒 WASM，選「完整」會明顯變慢。';
-  };
-  paintScope();
-  b.scopeSelect.addEventListener('change', async () => {
-    N.setRecogniseScope(b.scopeSelect.value);
-    await db.setKV('recogniseScope', b.scopeSelect.value);
-    paintScope();
-    // The label embeddings are built from this set, so they have to be redone.
-    if (visionState().ready || visionState().loading) {
-      toast('比對範圍已變更，正在重新編碼標籤…');
-      loadEngine();
-    } else {
-      toast('已更新比對範圍', 'ok');
-    }
-  });
 
   const paintCloud = async () => {
     const cfg = await db.getKV('cloud', {});
     b.cloudEndpoint.value = cfg.endpoint || '';
     b.cloudToken.value = cfg.token || '';
+    const src = cloudSource();
     const on = cloudReady();
-    b.cloudChip.textContent = on ? '已設定' : '未設定';
+    b.cloudChip.textContent = { builtin: '已內建', manual: '自訂設定', none: '未設定' }[src];
     b.cloudChip.className = on ? 'chip ok' : 'chip';
-    b.cloudHint.innerHTML = on
-      ? '拍照頁會出現「☁ 雲端辨識」按鈕。模型只負責認菜，分量與熱量仍由本機計算。'
-        + '<br><b>照片會上傳到你自己的 AWS 處理</b> —— 本機引擎仍可用，兩者隨時可切換。'
-      : '先在專案的 <code>server/cloudflare/</code> 部署 Worker（見該目錄的 README），把它印出的網址與你設進 <code>APP_TOKEN</code> 的那一串貼進上面兩格。'
-        + '<br>token 只存在這台裝置的瀏覽器裡，不會進 git、也不在公開網站的程式碼中。';
+    b.cloudHint.innerHTML = src === 'builtin'
+      ? `辨識服務已內建，開啟網站就能直接用，端點是 <code>${esc(cloudEndpoint())}</code>。`
+        + '<br><b>照片會上傳到這個端點處理</b>，再由模型回傳菜名；分量與熱量仍由這台裝置計算。'
+        + '<br>下面兩格留空即可，只有在內建 token 被換掉或用完額度時才需要自己填。'
+      : src === 'manual'
+        ? `目前使用你自己填的設定（<code>${esc(cloudEndpoint())}</code>）。按「清除」會回到內建的那一組。`
+        : '這個版本沒有內建 token（本機開發或建置時沒帶到 secret）。請填入端點與 token，或用有注入 secret 的 GitHub Pages 版本。';
   };
   paintCloud();
 
@@ -1504,7 +1136,6 @@ RENDERERS.settings = (b, root) => {
       if (!confirm('這會永久刪除這台裝置上所有飲食與記帳紀錄，確定嗎？')) return;
       await db.wipe(); await loadState(); toast('已清空', 'ok'); go('today');
     }
-    if (act === 'clear-model-cache') { clearModelCache(); toast('已送出清除快取'); }
     if (act === 'cloud-save') {
       const endpoint = b.cloudEndpoint.value.trim();
       const token = b.cloudToken.value.trim();
@@ -1514,11 +1145,8 @@ RENDERERS.settings = (b, root) => {
       await db.setKV('cloud', { endpoint, token });
       await paintCloud();
       b.cloudHint.innerHTML = '測試中…';
-      // A 1x1 JPEG: enough to prove the URL, CORS and the token without paying
-      // for a real recognition.
       try {
-        const px = await drawToBlob(1, 1, (ctx) => { ctx.fillStyle = '#888'; ctx.fillRect(0, 0, 1, 1); });
-        await analyzeRemote(px, { catalog: ['白飯'], timeoutMs: 45000 });
+        await pingCloud();
         b.cloudHint.innerHTML = '<b style="color:var(--accent)">連線成功</b> —— 端點、CORS 與 token 都正確。';
         toast('雲端連線成功', 'ok');
       } catch (e) {
@@ -1542,60 +1170,10 @@ RENDERERS.settings = (b, root) => {
       await paintCloud();
       toast('已清除雲端設定', 'ok');
     }
-    if (act === 'selftest') {
-      b.selftestOut.innerHTML = '<p class="hint">檢測中…（最多約 20 秒）</p>';
-      runSelftest();
-    }
   });
 };
 
 /* -------------------------------- boot ---------------------------------- */
-
-onVision((m) => {
-  const pill = $('#engine-pill'), label = $('#engine-label');
-  const b = bindsOf($('#view'));
-
-  if (m.type === 'loading') {
-    S.progress = null;
-    pill.dataset.state = 'loading';
-    label.textContent = `下載 ${m.engine.name}…`;
-  }
-  if (m.type === 'progress') {
-    // Kept in state so navigating away and back repaints the bar where it was
-    // instead of hiding it -- the download never stopped, only the view changed.
-    S.progress = m;
-    pill.dataset.state = 'loading';
-    label.textContent = m.pct == null ? '下載中…' : `下載 ${Math.round(m.pct)}%`;
-    paintProgress(b);
-  }
-  if (m.type === 'infer') {
-    pill.dataset.state = 'loading';
-    label.textContent = `辨識 ${Math.round(m.pct)}%`;
-  }
-  if (m.type === 'ready') {
-    S.progress = null;
-    S.engineError = null;
-    pill.dataset.state = 'ready';
-    label.textContent = `就緒 · ${m.device === 'webgpu' ? 'WebGPU' : 'CPU'}`;
-    paintProgress(b);
-  }
-  if (m.type === 'error') {
-    S.progress = null;
-    S.engineError = m.message;
-    pill.dataset.state = 'error';
-    label.textContent = '模型錯誤';
-    paintProgress(b);
-    toast(m.message, 'err');
-  }
-  if (m.type === 'warn') toast(m.message, 'err');
-  if (m.type === 'cache-cleared') toast('模型快取已清除', 'ok');
-  if (m.type === 'selftest') renderSelftest(m, b);
-
-  // Keep the card in step with the engine. Skipped for 'progress' and 'infer'
-  // so a chatty download does not rebuild the hint markup dozens of times a
-  // second -- paintProgress() handles those.
-  if (m.type !== 'progress' && m.type !== 'infer') paintEngineCard(b);
-});
 
 $('#tabbar').addEventListener('click', (ev) => {
   const t = ev.target.closest('[data-route]');
@@ -1614,23 +1192,11 @@ document.addEventListener('click', (ev) => {
 });
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeSheet(); });
 
-/**
- * Clear the in-flight load marker when the page is leaving normally.
- *
- * This is what separates "the user switched away during a 200 MB download" from
- * "the renderer was killed". pagehide runs on navigation and tab close; a
- * memory kill does not run it. Without this, closing the tab mid-download
- * looked identical to a crash and permanently disabled auto-load -- the app
- * then showed nothing but 上次載入中斷 and never loaded anything again.
- */
-window.addEventListener('pagehide', () => {
-  if (visionState().loading) clearAttempt();
-});
-
 (async function boot() {
   try {
     await N.loadFoods();
     await loadState();
+    setPill(cloudReady() ? 'ready' : 'error', cloudReady() ? '雲端辨識就緒' : '未設定辨識服務');
     const restored = await restorePendingScan();
     const fromHash = location.hash.slice(1);
     go(restored ? 'scan' : (ROUTES.includes(fromHash) ? fromHash : 'today'));

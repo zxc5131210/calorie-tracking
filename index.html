@@ -27,9 +27,9 @@
   </div>
   <div class="topbar-actions">
     <button class="icon-btn" id="btn-theme" title="切換佈景" aria-label="切換佈景">◐</button>
-    <div class="engine-pill" id="engine-pill" role="status" title="本機 AI 模型狀態">
+    <div class="engine-pill" id="engine-pill" role="status" title="辨識服務狀態">
       <span class="dot" id="engine-dot"></span>
-      <span id="engine-label">模型未載入</span>
+      <span id="engine-label">—</span>
     </div>
   </div>
 </header>
@@ -111,17 +111,7 @@
   <section class="page">
     <div class="page-head">
       <h1>拍照辨識</h1>
-      <p class="muted">照片與推論全部留在這台裝置，不會上傳任何伺服器。</p>
-    </div>
-
-    <div class="card engine-card">
-      <div class="card-head"><h2>本機模型</h2><span class="chip" data-bind="engineChip">尚未載入</span></div>
-      <div class="engine-grid" data-bind="engineGrid"></div>
-      <div class="engine-progress" data-bind="engineProgress" hidden>
-        <div class="bar"><i></i></div>
-        <small class="muted"></small>
-      </div>
-      <p class="hint" data-bind="engineHint"></p>
+      <p class="muted">照片會上傳辨識服務處理，分量與熱量在這台裝置計算。</p>
     </div>
 
     <div class="card">
@@ -143,9 +133,7 @@
       <div class="dz-btns">
         <button class="btn btn-primary" data-act="pick">從圖庫選擇</button>
         <button class="btn btn-ghost" data-act="camera">開啟相機</button>
-        <button class="btn btn-ghost" data-act="reanalyze" data-bind="reanalyzeBtn" hidden>重新辨識</button>
-        <button class="btn btn-ghost" data-act="scan-dishes" data-bind="scanBtn" hidden>掃描多道菜</button>
-        <button class="btn btn-primary" data-act="cloud-analyze" data-bind="cloudBtn" hidden>☁ 雲端辨識</button>
+        <button class="btn btn-primary" data-act="reanalyze" data-bind="reanalyzeBtn" hidden>重新辨識</button>
       </div>
       <div class="camera-live" data-bind="cameraLive" hidden>
         <video data-bind="video" playsinline muted></video>
@@ -211,7 +199,7 @@
 
 <template id="tpl-settings">
   <section class="page">
-    <div class="page-head"><h1>設定</h1><p class="muted">個人資料、目標與模型</p></div>
+    <div class="page-head"><h1>設定</h1><p class="muted">個人資料、目標與辨識服務</p></div>
 
     <div class="card">
       <div class="card-head"><h2>身體資料與熱量目標</h2></div>
@@ -224,43 +212,22 @@
       <div class="form-grid" data-bind="moneyForm"></div>
     </div>
 
-    <div class="card engine-card">
-      <div class="card-head"><h2>模型與隱私</h2><span class="chip" data-bind="engineChip">尚未載入</span></div>
-      <div class="engine-grid" data-bind="engineGrid"></div>
-      <div class="engine-progress" data-bind="engineProgress" hidden>
-        <div class="bar"><i></i></div>
-        <small class="muted"></small>
-      </div>
-      <p class="hint" data-bind="engineHint"></p>
-      <div class="field" style="margin-top:14px">
-        <label>拍照辨識比對範圍</label>
-        <select class="input" data-bind="scopeSelect">
-          <option value="core">常見品項（快）</option>
-          <option value="full">完整資料庫（慢，但涵蓋廣）</option>
-        </select>
-      </div>
-      <p class="hint" data-bind="scopeHint"></p>
-      <p class="hint">模型權重由 Hugging Face CDN 下載一次後存進瀏覽器快取，之後離線也能用。照片、推論與所有紀錄都只存在本機 IndexedDB。</p>
-      <div class="row-btns">
-        <button class="btn btn-ghost" data-act="selftest">連線自我檢測</button>
-        <button class="btn btn-ghost" data-act="clear-model-cache">清除模型快取</button>
-      </div>
-      <div data-bind="selftestOut"></div>
-    </div>
-
     <div class="card">
-      <div class="card-head"><h2>雲端辨識</h2><span class="chip" data-bind="cloudChip">未設定</span></div>
-      <div class="form-grid">
-        <div class="field span2"><label>端點網址（Lambda Function URL）</label>
-          <input class="input" type="url" inputmode="url" data-bind="cloudEndpoint" placeholder="https://xxxx.lambda-url.us-east-1.on.aws/"></div>
-        <div class="field span2"><label>Token</label>
-          <input class="input" type="password" autocomplete="off" data-bind="cloudToken" placeholder="deploy.sh 顯示的那一串"></div>
-      </div>
+      <div class="card-head"><h2>辨識服務</h2><span class="chip" data-bind="cloudChip">未設定</span></div>
+      <p class="hint" data-bind="cloudHint"></p>
+      <details style="margin-top:12px">
+        <summary class="muted" style="cursor:pointer">自訂端點與 token（選配）</summary>
+        <div class="form-grid" style="margin-top:10px">
+          <div class="field span2"><label>端點網址</label>
+            <input class="input" type="url" inputmode="url" data-bind="cloudEndpoint" placeholder="留空＝用內建的"></div>
+          <div class="field span2"><label>Token</label>
+            <input class="input" type="password" autocomplete="off" data-bind="cloudToken" placeholder="留空＝用內建的"></div>
+        </div>
+      </details>
       <div class="row-btns" style="margin-top:12px">
         <button class="btn btn-primary btn-sm" data-act="cloud-save">儲存並測試</button>
-        <button class="btn btn-ghost btn-sm" data-act="cloud-clear">清除</button>
+        <button class="btn btn-ghost btn-sm" data-act="cloud-clear">清除自訂</button>
       </div>
-      <p class="hint" data-bind="cloudHint"></p>
     </div>
 
     <div class="card">

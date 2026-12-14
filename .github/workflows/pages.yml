@@ -69,6 +69,49 @@ jobs:
           node --check server/cloudflare/worker.js && echo 'ok  server/cloudflare/worker.js'
           node server/cloudflare/test_worker.mjs
 
+      - name: Bake the app token into the bundle
+        env:
+          KCAL_APP_TOKEN: ${{ secrets.KCAL_APP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KCAL_APP_TOKEN}" ]; then
+            echo "::error::KCAL_APP_TOKEN is not set. Add it under Settings -> Secrets and variables -> Actions, using the same value as the worker's APP_TOKEN secret."
+            exit 1
+          fi
+          # Substituted here rather than committed: this repository is public, so
+          # a token in a commit is readable forever, survives rotation, and gets
+          # harvested by the scanners that crawl public repos. Rotating it is
+          # then a secret change plus a re-run, with no commit.
+          #
+          # This does NOT make the token secret -- it ships in the published JS
+          # and anyone can read it from the live page. The worker's daily cap is
+          # what bounds the damage. See assets/js/cloud-config.js.
+          python3 - <<'PY'
+          import os, pathlib, sys
+
+          token = os.environ['KCAL_APP_TOKEN']
+          # The value is pasted into a JS string literal, so a quote, backslash
+          # or newline in it would produce a bundle that does not parse -- and
+          # the parse check already ran, so nothing downstream would catch it.
+          bad = set('"\'\\\n\r') & set(token)
+          if bad:
+              sys.exit('KCAL_APP_TOKEN contains characters that cannot be embedded in a JS string literal')
+
+          p = pathlib.Path('assets/js/cloud-config.js')
+          s = p.read_text()
+          if '__KCAL_APP_TOKEN__' not in s:
+              sys.exit('placeholder __KCAL_APP_TOKEN__ not found in cloud-config.js')
+          p.write_text(s.replace('__KCAL_APP_TOKEN__', token))
+          PY
+          # Confirm the swap happened without printing the file.
+          if grep -q '__KCAL_APP_TOKEN__' assets/js/cloud-config.js; then
+            echo "::error::placeholder survived substitution"
+            exit 1
+          fi
+          cp assets/js/cloud-config.js /tmp/cloud-config.mjs
+          node --check /tmp/cloud-config.mjs
+          echo "ok  token injected, bundle still parses"
+
       - uses: actions/configure-pages@v5
 
       # deploy-pages@v4 could not see the artifact that upload-pages-artifact@v3

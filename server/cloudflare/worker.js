@@ -174,6 +174,56 @@ function unsupportedParam(message, model) {
   return name;
 }
 
+/* ------------------------------ daily cap ------------------------------- */
+
+/**
+ * Bound what one day can cost.
+ *
+ * The app's token ships inside a public static site, so it is readable by anyone
+ * who opens devtools, and ALLOWED_ORIGIN does not change that -- CORS restrains
+ * other pages' JavaScript, never curl. The token therefore stops being a
+ * security control and becomes a speed bump; this cap is what actually limits
+ * the damage, by putting a ceiling on the provider bill.
+ *
+ * Deliberately approximate. KV is eventually consistent, so simultaneous
+ * requests can read the same count and both be allowed -- the overshoot is a
+ * handful of calls, which is irrelevant against the thing being prevented (a
+ * flood running for hours). Making it exact needs a Durable Object, i.e. a paid
+ * plan, to buy precision that has no value here.
+ *
+ * Counted BEFORE the provider call, not after: the cost is incurred the moment
+ * the request leaves, whatever comes back. Counting successes only would let a
+ * flood of calls that fail late run up a real bill against a quota that never
+ * moves.
+ */
+const DEFAULT_DAILY_LIMIT = 200;
+
+async function reserveQuota(env) {
+  const limit = Number(env.DAILY_LIMIT ?? DEFAULT_DAILY_LIMIT);
+
+  // No binding means no cap. The worker stays deployable without the KV
+  // namespace, rather than refusing every request when it is missing.
+  if (!env.QUOTA || !Number.isFinite(limit) || limit <= 0) return { ok: true, remaining: null };
+
+  const key = `used:${new Date().toISOString().slice(0, 10)}`;   // UTC day
+  let used;
+  try {
+    used = Number(await env.QUOTA.get(key)) || 0;
+  } catch {
+    // KV unavailable: serve rather than break the app over a storage blip. The
+    // provider's own spend limit is the backstop for the window this opens.
+    return { ok: true, remaining: null };
+  }
+  if (used >= limit) return { ok: false, remaining: 0, limit };
+
+  // Only allowed requests write, so writes per day are capped by `limit` -- it
+  // stays inside the free plan's 1000 daily writes as long as the cap does.
+  try {
+    await env.QUOTA.put(key, String(used + 1), { expirationTtl: 172800 });
+  } catch { /* counted approximately; see above */ }
+  return { ok: true, remaining: Math.max(0, limit - used - 1), limit };
+}
+
 class ProviderError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
@@ -359,6 +409,14 @@ export default {
     const mime = payload.mime === 'image/png' ? 'image/png' : 'image/jpeg';
     const catalog = (Array.isArray(payload.catalog) ? payload.catalog : []).slice(0, 800).map(String);
 
+    const quota = await reserveQuota(env);
+    if (!quota.ok) {
+      return json(env, 429, {
+        error: `今天的辨識次數已用完（每日上限 ${quota.limit} 次），明天 UTC 00:00 重置。`
+          + '上限是用來擋住 token 外流後把額度燒光，要調整請改 wrangler.toml 的 DAILY_LIMIT。',
+      });
+    }
+
     const t0 = Date.now();
     let provider, out, model;
     try {
@@ -402,6 +460,7 @@ export default {
       dishes,
       model: `${provider.name}/${model}`,
       ms: Date.now() - t0,
+      remaining: quota.remaining,
       usage: out.usage,
     });
   },

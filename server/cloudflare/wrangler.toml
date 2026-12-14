@@ -36,6 +36,16 @@ ALLOWED_ORIGIN = "https://zxc5131210.github.io"
 # Set this only to force a specific model.
 # MODEL = "..." 
 
+# Daily request cap. The app's token ships inside a public static site, so it is
+# readable by anyone who opens the live page -- this cap, not the token, is what
+# bounds the provider bill if it leaks. Counting lives in KV; remove the binding
+# to disable the cap entirely.
+DAILY_LIMIT = "200"
+
 # Secrets are NOT set here -- they would end up in git. Set them with:
 #   npx wrangler secret put APP_TOKEN
 #   npx wrangler secret put GEMINI_API_KEY        # or ANTHROPIC_API_KEY
+
+[[kv_namespaces]]
+binding = "QUOTA"
+id = "1bfb3bab4c4344a9a3272b12fd6d9eb0"
