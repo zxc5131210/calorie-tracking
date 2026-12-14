@@ -39,6 +39,52 @@ GitHub Pages：push 到 `main` 會由 `.github/workflows/pages.yml` 自動部署
 
 ---
 
+## 紀錄存在哪裡、誰看得到
+
+兩種模式，由 `assets/js/firebase-config.js` 決定：
+
+| | 紀錄 | 照片 | 多裝置 |
+|---|---|---|---|
+| 佔位符未填（預設） | 這台裝置的 IndexedDB | 這台裝置 | 否 |
+| 填入 Firebase 專案 | Firestore，依名稱分帳 | **仍在這台裝置** | 是 |
+
+### 「用名稱登入」不是登入
+
+這點必須講白，因為它看起來像帳號系統：**沒有密碼，所以沒有認證。** 任何人打開這個公開網站、
+輸入任何名稱，就能讀取、修改、刪除那個名稱底下的全部紀錄。`server/firestore.rules` 也不假裝
+擋得住 —— 它只限制寫入必須長得像這個 app 的資料，免得有人拿這個 Firestore 當免費雲端硬碟。
+**那是在保護帳單，不是保護內容。**
+
+這是刻意的取捨：目的是「一家人各自分開記錄」，不是隱私。真要隱私，最小的改法是 Firebase
+Anonymous Auth 加上每個帳號一個 owner uid —— 代價是換裝置就拿不到舊紀錄，而那正是用名稱登入
+要換來的東西。
+
+### 照片為什麼不同步
+
+Firestore 單筆文件上限 1 MiB，縮圖後的餐點照片比這個大，要同步就得再開 Firebase Storage：
+另一個服務、另一套規則、另一筆帳單。匯出的 JSON 本來就不含照片，所以沒有任何既有功能因此失去
+東西 —— 但從別台裝置同步過來的紀錄在這裡沒有照片，`getPhoto()` 會回 null 而不是假裝有。
+
+### 衝突處理
+
+每筆紀錄帶 `updatedAt`，**後寫的贏**。兩台裝置同時改同一筆，晚寫的留下、早寫的消失。
+這是真實的限制而不是「沒有衝突」—— 對一份餐點紀錄是對的取捨，對需要對帳的東西就不是。
+
+### 設定步驟
+
+Firebase 的 web config（`apiKey` 那些）**設計上就是公開的**，是識別碼不是密鑰，所以直接 commit，
+不像辨識服務的 token 需要建置時注入。
+
+1. <https://console.firebase.google.com> 建專案
+2. 開 **Firestore Database**，選 production mode
+3. **Rules** 分頁貼上 `server/firestore.rules` 的內容，Publish
+4. 專案設定 → 一般 → 新增 Web app，把 config 填進 `assets/js/firebase-config.js`
+5. push 到 `main`
+
+第 3 步沒做的話，production mode 的預設規則會擋掉所有讀寫，app 會在選名稱那一步就失敗。
+
+---
+
 ## 熱量是怎麼算出來的
 
 這是整個專案最關鍵的設計取捨，而且換成遠端模型之後**完全沒有改**。模型不負責算數，只負責它真正擅長的視覺判斷：
@@ -131,13 +177,15 @@ index.html                  shell + 每個頁面的 <template>
 assets/css/app.css          設計系統（CSS 變數，深色／淺色）
 assets/js/
   app.js                    路由、狀態、所有畫面渲染
-  db.js                     IndexedDB（entries / photos / kv）
+  db.js                     紀錄存取：Firestore 或 IndexedDB，介面相同
+  firebase-config.js        Firebase 專案設定（公開識別碼，直接 commit）
   nutrition.js              食物表、容器幾何、分量與熱量計算、TDEE
   vision.js                 呼叫辨識服務、把結果對回食物表
   cloud-config.js           端點（寫死）與 token（建置時注入）
   charts.js                 無相依的 SVG 圖表
 data/foods.json             營養資料庫
 server/cloudflare/          Worker：金鑰保管、模型選擇、每日上限
+server/firestore.rules      Firestore 規則（限制資料形狀，不限制誰能存取）
 .github/workflows/pages.yml 部署 + JS/JSON 解析檢查 + token 注入
 ```
 

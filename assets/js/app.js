@@ -6,6 +6,7 @@ import * as db from './db.js';
 import * as N from './nutrition.js';
 import { analyzeRemote, pingCloud, setCloud, cloudReady, cloudSource, cloudEndpoint, matchFood } from './vision.js';
 import { barChart, stackedBar, rankList, emptyBox, ringDash } from './charts.js';
+import { firebaseConfigured } from './firebase-config.js';
 
 /* ------------------------------ utilities ------------------------------ */
 
@@ -1108,7 +1109,18 @@ RENDERERS.settings = (b, root) => {
 
   db.countEntries().then(async (n) => {
     const u = await db.usage();
-    b.dataStats.textContent = `目前 ${n} 筆紀錄${u ? ` · 已用 ${(u.usage / 1048576).toFixed(1)} MB / 可用 ${(u.quota / 1073741824).toFixed(1)} GB` : ''}。匯出不含照片。`;
+    const who = db.currentUser();
+    // Say where the records actually are. "0 筆紀錄" means something very
+    // different depending on whether that is this device or a shared account.
+    const where = db.isCloud()
+      ? `「${who.name}」的帳號（Firestore，多裝置共用）`
+      : '這台裝置（IndexedDB，不同步）';
+    b.dataStats.innerHTML = `目前 ${n} 筆紀錄，存在${esc(where)}。`
+      + (u ? `本機已用 ${(u.usage / 1048576).toFixed(1)} MB / 可用 ${(u.quota / 1073741824).toFixed(1)} GB。` : '')
+      + '匯出不含照片。'
+      + (db.isCloud()
+        ? '<br><b>名稱不是密碼</b> —— 知道名稱的人都能讀寫這份紀錄。照片只留在拍攝的那台裝置上。'
+        : '');
   });
 
   root.addEventListener('click', async (ev) => {
@@ -1172,6 +1184,76 @@ RENDERERS.settings = (b, root) => {
   });
 };
 
+/* ------------------------------- sign-in -------------------------------- */
+
+/**
+ * Choose whose records to show.
+ *
+ * This is NOT authentication and the UI says so. There is no password, so
+ * anyone who opens the site can type any name and read or change those records.
+ * That was a deliberate choice for a shared household tracker; the note under
+ * the button exists so nobody discovers it by surprise later.
+ */
+function showSignin() {
+  const root = $('#signin-root');
+  const input = $('#signin-name');
+  const note = $('#signin-note');
+  root.hidden = false;
+  note.innerHTML = '名稱只是用來分開每個人的紀錄，<b>沒有密碼也不是登入</b> —— 知道名稱的人都看得到這份紀錄。';
+
+  const go = async (name) => {
+    try {
+      $('#signin-go').disabled = true;
+      await db.setUser(name);
+      const { moved } = await db.migrateLocalToCloud();
+      root.hidden = true;
+      await startApp();
+      if (moved) toast(`已把這台裝置原本的 ${moved} 筆紀錄歸到「${db.currentUser().name}」`, 'ok');
+    } catch (e) {
+      note.innerHTML = `<b style="color:var(--danger)">${esc(e.message)}</b>`;
+      $('#signin-go').disabled = false;
+    }
+  };
+
+  $('#signin-go').onclick = () => go(input.value);
+  input.onkeydown = (ev) => { if (ev.key === 'Enter') go(input.value); };
+
+  // Offering the existing names matters more than it looks: typing a name that
+  // differs only in case or spacing would otherwise open an empty account, which
+  // reads as "my records are gone".
+  db.listUsers().then((users) => {
+    if (!users.length) return;
+    $('#signin-known-hint').hidden = false;
+    $('#signin-known').innerHTML = users.map((u) =>
+      `<button data-user="${esc(u.name)}"><span class="who">${esc([...u.name][0] || '?')}</span>${esc(u.name)}</button>`).join('');
+    $('#signin-known').onclick = (ev) => {
+      const n = ev.target.closest('[data-user]')?.dataset.user;
+      if (n) go(n);
+    };
+  }).catch((e) => {
+    note.innerHTML = `<b style="color:var(--danger)">讀取名單失敗：${esc(e.message)}</b>`
+      + '<br>仍然可以直接輸入名稱開始；這通常代表 Firestore 規則或網路有問題。';
+  });
+
+  input.focus();
+}
+
+function paintUserButton() {
+  const btn = $('#btn-user');
+  const u = db.currentUser();
+  if (!btn) return;
+  btn.hidden = !firebaseConfigured();
+  if (u) {
+    btn.textContent = [...u.name][0] || '◍';
+    btn.title = `目前：${u.name}（點擊切換）`;
+  }
+  btn.onclick = async () => {
+    if (!confirm(`切換使用者？目前是「${u?.name ?? '—'}」。\n紀錄不會刪除，只是改看另一個人的。`)) return;
+    await db.signOut();
+    location.reload();
+  };
+}
+
 /* -------------------------------- boot ---------------------------------- */
 
 $('#tabbar').addEventListener('click', (ev) => {
@@ -1191,10 +1273,10 @@ document.addEventListener('click', (ev) => {
 });
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeSheet(); });
 
-(async function boot() {
-  try {
-    await N.loadFoods();
-    await loadState();
+/** Everything that needs to know whose records these are. */
+async function startApp() {
+  await loadState();
+  paintUserButton();
     setPill(cloudReady() ? 'ready' : 'error', cloudReady() ? '雲端辨識就緒' : '未設定辨識服務');
     const restored = await restorePendingScan();
     const fromHash = location.hash.slice(1);
@@ -1202,6 +1284,16 @@ document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeShe
     if (restored) toast('已還原剛才選的照片', 'ok');
     // expose for console debugging / future app shell
     window.__kcal = { S, db, N, matchFood };
+}
+
+(async function boot() {
+  try {
+    await N.loadFoods();
+    await db.restoreUser();
+    // With Firebase configured and nobody chosen, the app cannot know which
+    // records to load, so it asks before doing anything else.
+    if (firebaseConfigured() && !db.currentUser()) { showSignin(); return; }
+    await startApp();
   } catch (e) {
     $('#view').innerHTML = `<div class="card"><h2>啟動失敗</h2><p class="hint">${esc(e.message)}</p></div>`;
   }

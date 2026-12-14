@@ -26,6 +26,7 @@
     </div>
   </div>
   <div class="topbar-actions">
+    <button class="icon-btn" id="btn-user" title="切換使用者" aria-label="切換使用者" hidden>◍</button>
     <button class="icon-btn" id="btn-theme" title="切換佈景" aria-label="切換佈景">◐</button>
     <div class="engine-pill" id="engine-pill" role="status" title="辨識服務狀態">
       <span class="dot" id="engine-dot"></span>
@@ -247,6 +248,23 @@
     </div>
   </section>
 </template>
+
+<!-- Sign-in. Covers the app rather than being a route, because a route can be
+     navigated away from and this one must not be. -->
+<div id="signin-root" hidden>
+  <div class="signin-card">
+    <div class="signin-brand"><span class="logo">K</span><div><b>Kcal</b><small class="muted">飲控記帳</small></div></div>
+    <h2>你是誰？</h2>
+    <p class="hint" id="signin-known-hint" hidden>選一個，或在下面輸入新名稱建立紀錄。</p>
+    <div class="signin-known" id="signin-known"></div>
+    <div class="field">
+      <label for="signin-name">名稱</label>
+      <input class="input" id="signin-name" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="例如：Ian" maxlength="60">
+    </div>
+    <button class="btn btn-primary btn-lg" id="signin-go">開始記錄</button>
+    <p class="hint" id="signin-note"></p>
+  </div>
+</div>
 
 <div class="sheet-root" id="sheet-root" hidden>
   <div class="sheet-backdrop" data-act="close-sheet"></div>
