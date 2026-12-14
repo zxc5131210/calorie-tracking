@@ -34,11 +34,14 @@ export const ENGINES = [
 
 const state = {
   worker: null,
-  ready: false,
-  loading: false,
+  ready: false,          // an engine is loaded and usable RIGHT NOW
+  loading: false,        // a load is in flight (possibly an upgrade)
+  engineId: 'none',      // the tier the user has chosen
+  activeEngineId: null,  // the tier actually loaded
+  pendingEngineId: null, // the tier currently downloading, if any
   device: null,
   vlm: null,
-  engineId: 'none',
+  req: 0,                // monotonic id for engine load requests
   listeners: new Set(),
 };
 
@@ -52,35 +55,54 @@ function ensureWorker() {
   state.worker = new Worker(new URL('./vision.worker.js', import.meta.url), { type: 'module' });
   state.worker.onmessage = (ev) => {
     const m = ev.data;
+    // Discard anything belonging to a load the user has already moved on from.
+    if (m.req != null && m.req !== state.req) return;
+
     if (m.type === 'ready') {
-      state.ready = true; state.loading = false;
-      state.device = m.device; state.vlm = m.vlm;
+      state.ready = true;
+      state.loading = false;
+      state.activeEngineId = state.pendingEngineId ?? state.activeEngineId;
+      state.pendingEngineId = null;
+      state.device = m.device;
+      state.vlm = m.vlm;
     } else if (m.type === 'error') {
       state.loading = false;
+      state.pendingEngineId = null;
     }
     emit(m);
   };
   state.worker.onerror = (e) => {
     state.loading = false;
+    state.pendingEngineId = null;
     emit({ type: 'error', message: `Worker 載入失敗：${e.message || 'unknown'}` });
   };
   return state.worker;
 }
 
-/** Download + initialise the selected tier. Resolves when the engine is usable. */
+/**
+ * Download + initialise the selected tier.
+ *
+ * Switching tier while a download is running does NOT take the app offline: the
+ * engine already loaded stays usable and `ready` stays true, so photos can still
+ * be analysed while a bigger model downloads behind it. The worker only swaps
+ * the pipeline over once the replacement has finished loading.
+ */
 export function initEngine(engineId) {
   const eng = ENGINES.find((e) => e.id === engineId) || ENGINES[0];
+  const req = ++state.req;
   state.engineId = eng.id;
+  state.pendingEngineId = eng.id;
   state.loading = true;
-  state.ready = false;
-  emit({ type: 'loading', engine: eng });
+  // NOTE: state.ready is deliberately NOT cleared here.
+  emit({ type: 'loading', engine: eng, req });
   const w = ensureWorker();
   return new Promise((resolve, reject) => {
     const off = onVision((m) => {
+      if (m.req != null && m.req !== req) return;
       if (m.type === 'ready') { off(); resolve(m); }
       else if (m.type === 'error') { off(); reject(new Error(m.message)); }
     });
-    w.postMessage({ type: 'init', vlmId: eng.vlmId || 'none' });
+    w.postMessage({ type: 'init', vlmId: eng.vlmId || 'none', req });
   });
 }
 
