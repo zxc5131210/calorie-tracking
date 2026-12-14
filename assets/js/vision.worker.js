@@ -387,22 +387,6 @@ async function expectedBytes(task, id, dtype) {
   } catch { return 0; }
 }
 
-async function estimateSize(vlmId) {
-  try {
-    await loadLib();
-    if (!T.ModelRegistry) return null;
-    const dev = await detectDevice();
-    const out = {};
-    const pairs = [['base', 'zero-shot-image-classification', BASE_MODEL, dev === 'webgpu' ? 'fp16' : 'q8']];
-    if (vlmId && vlmId !== 'none') pairs.push(['vlm', 'image-text-to-text', vlmId, dev === 'webgpu' ? 'q4f16' : 'q4']);
-    for (const [key, task, id, dtype] of pairs) {
-      const files = await T.ModelRegistry.get_pipeline_files(task, id, { dtype });
-      const metas = await Promise.all(files.map((f) => T.ModelRegistry.get_file_metadata(id, f).catch(() => null)));
-      out[key] = metas.reduce((s, m) => s + (m?.size || 0), 0);
-    }
-    return out;
-  } catch { return null; }
-}
 
 /* -------------------------------- analyse ------------------------------- */
 
@@ -510,11 +494,10 @@ function extractText(out) {
 /* ------------------------------- dispatch ------------------------------- */
 
 self.onmessage = async (ev) => {
-  const { type, id, ...payload } = ev.data || {};
+  const { type, ...payload } = ev.data || {};
   try {
     if (type === 'init') await init(payload);
     else if (type === 'analyze') await analyze(payload);
-    else if (type === 'size') post({ type: 'size', id, sizes: await estimateSize(payload.vlmId) });
     else if (type === 'selftest') await selftest();
     else if (type === 'clear-cache') {
       const names = await caches.keys();
