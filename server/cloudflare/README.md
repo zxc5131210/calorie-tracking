@@ -97,17 +97,22 @@ curl: (35) error:0A000410:SSL routines::sslv3 alert handshake failure
 
 **這不是網路不通，也不是 Worker 壞掉。** DNS 解析成功、TCP 三毫秒就連上，卡的是 TLS —— Cloudflare 還在簽發這個新主機名的憑證。實測約 2.5 分鐘後好。看到 `curl: (35)` 就是等，不要去改設定。
 
-#### 部署後先確認 secret 真的在
+#### 部署後要用 `secret list` 確認，不要看 deploy 的綁定表
 
-`wrangler deploy` 會列出綁定。如果只看到 `ALLOWED_ORIGIN`、沒有 `APP_TOKEN` 與金鑰，代表 secret 還沒設 —— 這時 Worker 會對**每一個**請求回 401，因為比對的目標是空字串。
+```bash
+npx wrangler@latest secret list
+```
 
+```json
+[
+  { "name": "APP_TOKEN",       "type": "secret_text" },
+  { "name": "ANTHROPIC_API_KEY", "type": "secret_text" }
+]
 ```
-Your Worker has access to the following bindings:
-Binding                                               Resource
-env.ALLOWED_ORIGIN ("https://...")                    Environment Variable
-env.APP_TOKEN                                         Secret            ← 要有這兩行
-env.GEMINI_API_KEY                                    Secret
-```
+
+**`wrangler deploy` 印出的綁定表不可靠** —— 實測一個已經存在的 `ANTHROPIC_API_KEY` 並沒有出現在那張表裡，表上只有 `wrangler.toml` 宣告的 `[vars]`。拿它當檢查會得到假陰性。
+
+`APP_TOKEN` 若不存在，Worker 會對**每一個**請求回 401，因為比對的對象是空字串 —— 而這跟「token 打錯」的症狀完全一樣，從回應分不出來。
 
 secret 設好後**不需要重新 deploy**，立即生效。
 
