@@ -16,12 +16,12 @@
  */
 
 export const FIREBASE_CONFIG = {
-  apiKey: '__FIREBASE_API_KEY__',
-  authDomain: '__FIREBASE_AUTH_DOMAIN__',
-  projectId: '__FIREBASE_PROJECT_ID__',
-  storageBucket: '__FIREBASE_STORAGE_BUCKET__',
-  messagingSenderId: '__FIREBASE_SENDER_ID__',
-  appId: '__FIREBASE_APP_ID__',
+  apiKey: 'AIzaSyABdpq5B-mvo2dyfkfonbgl7gBBS3tkvDs',
+  authDomain: 'cols-tracker.firebaseapp.com',
+  projectId: 'cols-tracker',
+  storageBucket: 'cols-tracker.firebasestorage.app',
+  messagingSenderId: '611562592073',
+  appId: '1:611562592073:web:e96f0b8697dd08f347ec98',
 };
 
 /** Pinned rather than floating: a major bump has broken the modular API before. */

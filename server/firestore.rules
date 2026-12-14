@@ -43,9 +43,15 @@ service cloud.firestore {
     match /users/{user} {
       // The account document: just a display name and timestamps.
       allow read: if true;
-      allow write: if request.resource.data.keys().hasOnly(['name', 'createdAt', 'lastSeen'])
+      allow create, update: if request.resource.data.keys().hasOnly(['name', 'createdAt', 'lastSeen'])
         && request.resource.data.name is string
         && request.resource.data.name.size() <= 60;
+      // Delete needs its own rule. A delete carries no request.resource, so the
+      // validation above can never pass for one -- without this an account
+      // created by a typo would stay in the sign-in list permanently, with no
+      // way to remove it. Found by a probe that deleted its own test account
+      // and got 403.
+      allow delete: if true;
 
       match /entries/{entryId} {
         allow read: if true;
