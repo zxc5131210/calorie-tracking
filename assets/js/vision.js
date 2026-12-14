@@ -135,7 +135,16 @@ export function initEngine(engineId, { stallMs = 90000 } = {}) {
       else if (m.type === 'error') finish(reject, new Error(m.message));
     });
     arm();
-    w.postMessage({ type: 'init', vlmId: eng.vlmId || 'none', req });
+    // Labels travel with init: the text encoder runs once here, inside the
+    // progress bar, and is then disposed -- so taking a photo never pays for it.
+    w.postMessage({
+      type: 'init', vlmId: eng.vlmId || 'none', req,
+      labels: {
+        food: foodPrompts(),
+        container: containerPrompts().map((c) => c.prompt),
+        fill: fillPrompts().map((f) => f.prompt),
+      },
+    });
   });
 }
 
@@ -166,16 +175,33 @@ export function analyzePhoto(blob) {
       if (m.type === 'result') { off(); resolve(shape(m, fp)); }
       else if (m.type === 'error') { off(); reject(new Error(m.message)); }
     });
-    w.postMessage({ type: 'analyze', blob, foodPrompts: fp, containerPrompts: cp, fillPrompts: flp });
+    // The label text is already embedded in the worker; only the ids are needed
+    // here, to map a winning index back to a container / fill level.
+    w.postMessage({ type: 'analyze', blob, containerPrompts: cp, fillPrompts: flp });
   });
 }
 
 /** Turn raw worker scores into candidate foods + a starting portion guess. */
+/**
+ * Cosine similarity is not a probability -- SigLIP's calibrated sigmoid needs
+ * logit_scale and logit_bias, which this model does not publish, and they are
+ * not worth inventing. Ranking is unaffected, so the raw similarities are
+ * rescaled across the returned candidates purely so the UI has something
+ * comparable to show, and the UI calls it a relative score.
+ */
+function relativeScores(cands) {
+  if (!cands.length) return cands;
+  const hi = cands[0].score;
+  const lo = cands[cands.length - 1].score;
+  const span = hi - lo || 1;
+  return cands.map((c, i) => ({ ...c, score: i === 0 ? 1 : Math.max(0.02, (c.score - lo) / span) }));
+}
+
 function shape(m, fp) {
   const table = promptFoods();  // the prompt list was built from these, in this
                                 // order; foods() prepends the user's custom
                                 // rows and would shift every index.
-  let candidates = m.foods.map((x) => ({ food: table[x.i], score: x.score })).filter((c) => c.food);
+  let candidates = relativeScores(m.foods.map((x) => ({ food: table[x.i], score: x.score })).filter((c) => c.food));
 
   // VLM override: if its dish name matches a table row better than SigLIP's top
   // pick, promote that row to the front.
