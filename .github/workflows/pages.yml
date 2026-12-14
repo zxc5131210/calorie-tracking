@@ -104,6 +104,43 @@ jobs:
           node --check /tmp/cloud-config.mjs
           echo "ok  token injected, bundle still parses"
 
+      - name: Version every asset URL so a stale cache cannot serve old code
+        run: |
+          set -euo pipefail
+          V="${GITHUB_SHA::12}"
+          # GitHub Pages serves assets with cache-control: max-age=600 and the
+          # headers are not configurable, so a browser holding app.js keeps it
+          # for up to ten minutes -- longer in practice on mobile Safari. That
+          # surfaced as a fixed bug appearing unfixed on the user's phone while
+          # the deployed file already contained the fix.
+          #
+          # Query strings are enough: a different URL is a different cache entry.
+          # Every relative module import has to carry it too, because versioning
+          # only the <script> tag leaves its imports on the old URLs -- which is
+          # the subtle half of this problem.
+          python3 - "$V" <<'PY'
+          import pathlib, re, sys
+          v = sys.argv[1]
+          n = 0
+          for p in list(pathlib.Path('assets/js').glob('*.js')) + [pathlib.Path('index.html')]:
+              s = p.read_text()
+              before = s
+              s = re.sub(r"(from '\./[A-Za-z0-9_-]+\.js)'", rf"\1?v={v}'", s)
+              s = s.replace('./assets/js/app.js"', f'./assets/js/app.js?v={v}"')
+              s = s.replace('./assets/css/app.css"', f'./assets/css/app.css?v={v}"')
+              s = s.replace("'./data/foods.json'", f"'./data/foods.json?v={v}'")
+              if s != before:
+                  p.write_text(s)
+                  n += 1
+                  print(f'  versioned {p}')
+          if n == 0:
+              sys.exit('nothing was versioned -- the patterns no longer match the source')
+          PY
+          grep -q "app.js?v=${V}" index.html || { echo "::error::index.html script tag not versioned"; exit 1; }
+          grep -q "db.js?v=${V}" assets/js/app.js || { echo "::error::module imports not versioned"; exit 1; }
+          for f in assets/js/*.js; do cp "$f" "/tmp/v-$(basename "$f").mjs"; node --check "/tmp/v-$(basename "$f").mjs"; done
+          echo "ok  assets versioned as ${V} and still parse"
+
       - uses: actions/configure-pages@v5
 
       # deploy-pages@v4 could not see the artifact that upload-pages-artifact@v3

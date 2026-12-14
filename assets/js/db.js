@@ -11,12 +11,16 @@
  *   users/{key}/entries/{id}    the same entry shape, plus updatedAt
  *   users/{key}/kv/{key}        { v, updatedAt }
  *
- * Photos stay local in both modes. A Firestore document is capped at 1 MiB and a
- * downscaled meal photo is bigger than that, so they would need Firebase
- * Storage: another service, another set of rules, another bill. The export has
- * always excluded photos for the same reason, so nothing that depended on them
- * loses anything -- but a record synced from another device has no photo here,
- * and getPhoto returns null for it rather than pretending otherwise.
+ * Photos sync too, as base64 in users/{key}/photos/{id}. A Firestore document is
+ * capped at 1 MiB, so the caller must compress below PHOTO_MAX_BYTES first --
+ * see fitPhoto() in app.js. Keeping them in a document rather than Firebase
+ * Storage means one service and one set of rules; the cost is that a photo has
+ * to fit inside a document, which is exactly what the compression buys.
+ *
+ * They are written to this device AS WELL, which is both the offline copy and
+ * the fast path: reads check IndexedDB first and only fall back to Firestore,
+ * caching what comes back so the second view of another device's photo is local
+ * too.
  *
  * Conflict handling is last-write-wins via updatedAt. Two devices editing the
  * same record concurrently means the later write survives and the earlier one is
@@ -38,6 +42,27 @@ const DB_VER = 1;
  * "who is signed in HERE", which is per-device by definition.
  */
 const DEVICE_KEYS = new Set(['theme', 'cloud', 'pendingScan', 'user']);
+
+/**
+ * Largest photo that may be uploaded, as raw bytes before base64.
+ *
+ * A Firestore document caps at 1 MiB (1,048,576 bytes) including field names and
+ * encoding overhead, and base64 inflates by 4/3. 640 KB raw becomes about 853 KB
+ * encoded, leaving room for the rest of the document. Anything larger is refused
+ * here rather than failing inside the SDK with an opaque error.
+ */
+export const PHOTO_MAX_BYTES = 640 * 1024;
+
+/**
+ * Why the last photo upload failed, if it did.
+ *
+ * Surfaced so the UI can say "saved, but the photo stayed on this device"
+ * instead of either lying or saying nothing. Most often this is the photos rule
+ * not being published yet.
+ */
+let _photoSyncError = null;
+export const photoSyncError = () => _photoSyncError;
+export const clearPhotoSyncError = () => { _photoSyncError = null; };
 
 let _db = null;
 
@@ -139,6 +164,21 @@ async function firestore() {
 const userDoc = (fs, store) => fs.doc(store, 'users', _user.key);
 const entriesCol = (fs, store) => fs.collection(store, 'users', _user.key, 'entries');
 const kvCol = (fs, store) => fs.collection(store, 'users', _user.key, 'kv');
+const photoCol = (fs, store) => fs.collection(store, 'users', _user.key, 'photos');
+
+const blobToB64 = (blob) => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => res(String(r.result).split(',')[1]);
+  r.onerror = () => rej(new Error('無法讀取照片'));
+  r.readAsDataURL(blob);
+});
+
+const b64ToBlob = (b64, mime = 'image/jpeg') => {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+};
 
 /** Sign in, which here means nothing more than choosing whose records to show. */
 export async function setUser(name) {
@@ -183,9 +223,12 @@ export async function listUsers() {
 /* ------------------------------- entries ------------------------------- */
 
 export async function putEntry(entry, photoBlob) {
-  // The photo is written locally first and unconditionally -- it is the one
-  // thing no other device can recover for us.
+  // Local first and unconditionally: it is the copy that works offline and the
+  // one every later read hits before touching the network.
   if (photoBlob) {
+    if (photoBlob.size > PHOTO_MAX_BYTES) {
+      throw new Error(`照片 ${Math.round(photoBlob.size / 1024)} KB 超過上限 ${Math.round(PHOTO_MAX_BYTES / 1024)} KB，請先壓縮`);
+    }
     const t = await tx(['photos'], 'readwrite');
     t.objectStore('photos').put({ id: entry.id, blob: photoBlob });
     await done(t);
@@ -193,6 +236,27 @@ export async function putEntry(entry, photoBlob) {
   if (isCloud()) {
     const { fs, store } = await firestore();
     await fs.setDoc(fs.doc(entriesCol(fs, store), entry.id), { ...entry, updatedAt: Date.now() });
+    if (photoBlob) {
+      // After the record on purpose: a photo with no record is invisible, while
+      // a record with no photo still shows everything else.
+      //
+      // And NOT fatal. The photos rule has to be published separately, so this
+      // write can be denied on a project whose rules are a version behind --
+      // letting that reject would lose the meal itself over a thumbnail. The
+      // local copy is already saved, so the only thing missed is cross-device
+      // sync of the image.
+      try {
+        await fs.setDoc(fs.doc(photoCol(fs, store), entry.id), {
+          b64: await blobToB64(photoBlob),
+          mime: photoBlob.type || 'image/jpeg',
+          bytes: photoBlob.size,
+          updatedAt: Date.now(),
+        });
+      } catch (e) {
+        _photoSyncError = e?.message || String(e);
+        console.warn('[kcal] 照片沒有同步到雲端，但已存在這台裝置：', _photoSyncError);
+      }
+    }
   } else {
     const t = await tx(['entries'], 'readwrite');
     t.objectStore('entries').put(entry);
@@ -208,6 +272,7 @@ export async function deleteEntry(id) {
   if (isCloud()) {
     const { fs, store } = await firestore();
     await fs.deleteDoc(fs.doc(entriesCol(fs, store), id));
+    await fs.deleteDoc(fs.doc(photoCol(fs, store), id)).catch(() => {});
   } else {
     const t2 = await tx(['entries'], 'readwrite');
     t2.objectStore('entries').delete(id);
@@ -233,11 +298,29 @@ export async function listEntries(fromTs = 0, toTs = Number.MAX_SAFE_INTEGER) {
   return out.sort((a, b) => b.ts - a.ts);
 }
 
-/** Null for a record that was created on another device -- see the file header. */
+/**
+ * The photo for one record: this device if it has it, otherwise Firestore.
+ *
+ * What comes back from Firestore is written to IndexedDB on the way through, so
+ * viewing a photo taken on another phone costs one network read and none after.
+ */
 export async function getPhoto(id) {
   const t = await tx(['photos'], 'readonly');
   const rec = await reqp(t.objectStore('photos').get(id));
-  return rec ? rec.blob : null;
+  if (rec) return rec.blob;
+  if (!isCloud()) return null;
+  try {
+    const { fs, store } = await firestore();
+    const snap = await fs.getDoc(fs.doc(photoCol(fs, store), id));
+    if (!snap.exists()) return null;
+    const { b64, mime } = snap.data() || {};
+    if (!b64) return null;
+    const blob = b64ToBlob(b64, mime);
+    const t2 = await tx(['photos'], 'readwrite');
+    t2.objectStore('photos').put({ id, blob });
+    await done(t2);
+    return blob;
+  } catch { return null; }
 }
 
 /**
@@ -250,7 +333,16 @@ export async function getPhoto(id) {
  */
 export async function photoIds() {
   const t = await tx(['photos'], 'readonly');
-  return new Set(await reqp(t.objectStore('photos').getAllKeys()));
+  const ids = new Set(await reqp(t.objectStore('photos').getAllKeys()));
+  if (!isCloud()) return ids;
+  try {
+    // Ids only, never the images: this answers "which rows have a thumbnail",
+    // and pulling every base64 blob to answer that would be absurd.
+    const { fs, store } = await firestore();
+    const snap = await fs.getDocs(photoCol(fs, store));
+    snap.docs.forEach((d) => ids.add(d.id));
+  } catch { /* the local-only answer is still useful */ }
+  return ids;
 }
 
 export async function countEntries() {
@@ -343,12 +435,21 @@ export async function importAll(payload, { merge = true } = {}) {
 }
 
 async function clearCloud(fs, store) {
-  for (const col of [entriesCol(fs, store), kvCol(fs, store)]) {
-    const snap = await fs.getDocs(col);
-    for (let i = 0; i < snap.docs.length; i += 400) {
-      const batch = fs.writeBatch(store);
-      for (const d of snap.docs.slice(i, i + 400)) batch.delete(d.ref);
-      await batch.commit();
+  // Per collection, because one of them may be unreachable. The photos rule is
+  // published separately, so on a project whose rules are a version behind even
+  // READING that collection is denied -- and letting that reject would make
+  // "clear all data" fail outright while the entries it was asked to remove are
+  // still sitting there.
+  for (const col of [entriesCol(fs, store), kvCol(fs, store), photoCol(fs, store)]) {
+    try {
+      const snap = await fs.getDocs(col);
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = fs.writeBatch(store);
+        for (const d of snap.docs.slice(i, i + 400)) batch.delete(d.ref);
+        await batch.commit();
+      }
+    } catch (e) {
+      console.warn('[kcal] 無法清除某個集合：', e?.message || e);
     }
   }
 }
