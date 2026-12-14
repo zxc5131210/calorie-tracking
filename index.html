@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="description" content="拍照辨識食物、估算分量與熱量，並同步記帳。全部在瀏覽器本機運算，資料不離開裝置。">
+<title>Kcal — 飲控記帳</title>
+<link rel="manifest" href="./app.webmanifest">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%A5%97%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./assets/css/app.css">
+</head>
+<body data-theme="dark">
+
+<div class="aurora" aria-hidden="true"><span></span><span></span><span></span></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">K</div>
+    <div class="brand-text">
+      <strong>Kcal</strong>
+      <small>飲控 × 記帳</small>
+    </div>
+  </div>
+  <div class="topbar-actions">
+    <button class="icon-btn" id="btn-theme" title="切換佈景" aria-label="切換佈景">◐</button>
+    <div class="engine-pill" id="engine-pill" role="status" title="本機 AI 模型狀態">
+      <span class="dot" id="engine-dot"></span>
+      <span id="engine-label">模型未載入</span>
+    </div>
+  </div>
+</header>
+
+<nav class="tabbar" id="tabbar">
+  <button class="tab is-active" data-route="today"><span class="ico">◎</span><span>今日</span></button>
+  <button class="tab" data-route="scan"><span class="ico">⌾</span><span>拍照辨識</span></button>
+  <button class="tab" data-route="log"><span class="ico">≡</span><span>紀錄</span></button>
+  <button class="tab" data-route="stats"><span class="ico">◴</span><span>統計</span></button>
+  <button class="tab" data-route="settings"><span class="ico">⚙</span><span>設定</span></button>
+</nav>
+
+<main id="view" class="view"></main>
+
+<!-- ======================= TEMPLATES ======================= -->
+
+<template id="tpl-today">
+  <section class="page">
+    <div class="page-head">
+      <h1>今日總覽</h1>
+      <p class="muted" data-bind="dateLabel"></p>
+    </div>
+
+    <div class="grid-2">
+      <div class="card ring-card">
+        <div class="ring-wrap">
+          <svg viewBox="0 0 160 160" class="ring" aria-hidden="true">
+            <circle class="ring-bg" cx="80" cy="80" r="68"></circle>
+            <circle class="ring-fg" cx="80" cy="80" r="68" data-bind="kcalRing"></circle>
+          </svg>
+          <div class="ring-center">
+            <strong data-bind="kcalNow">0</strong>
+            <span class="muted" data-bind="kcalTargetLabel">/ 0 kcal</span>
+            <em data-bind="kcalRemain"></em>
+          </div>
+        </div>
+        <div class="macro-bars" data-bind="macroBars"></div>
+      </div>
+
+      <div class="stack">
+        <div class="card kpi">
+          <span class="kpi-label">今日花費</span>
+          <strong class="kpi-value" data-bind="spendToday">—</strong>
+          <span class="kpi-sub muted" data-bind="spendBudget"></span>
+          <div class="bar"><i data-bind="spendBar"></i></div>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">本月累計</span>
+          <strong class="kpi-value" data-bind="spendMonth">—</strong>
+          <span class="kpi-sub muted" data-bind="spendMonthSub"></span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">近 7 日平均熱量</span>
+          <strong class="kpi-value" data-bind="kcalAvg7">—</strong>
+          <span class="kpi-sub muted" data-bind="kcalAvg7Sub"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="quick-row">
+      <button class="btn btn-primary btn-lg" data-act="go-scan"><span>⌾</span> 拍照記錄一餐</button>
+      <button class="btn btn-ghost" data-act="quick-meal"><span>✚</span> 手動加餐</button>
+      <button class="btn btn-ghost" data-act="quick-expense"><span>＄</span> 只記帳</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>今日紀錄</h2><span class="muted" data-bind="todayCount"></span></div>
+      <div data-bind="todayList" class="entry-list"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>近 14 日熱量</h2></div>
+      <div data-bind="chart14"></div>
+    </div>
+  </section>
+</template>
+
+<template id="tpl-scan">
+  <section class="page">
+    <div class="page-head">
+      <h1>拍照辨識</h1>
+      <p class="muted">照片與推論全部留在這台裝置，不會上傳任何伺服器。</p>
+    </div>
+
+    <div class="card engine-card">
+      <div class="card-head"><h2>本機模型</h2><span class="chip" data-bind="engineChip">尚未載入</span></div>
+      <div class="engine-grid" data-bind="engineGrid"></div>
+      <div class="engine-progress" data-bind="engineProgress" hidden>
+        <div class="bar"><i></i></div>
+        <small class="muted"></small>
+      </div>
+      <p class="hint" data-bind="engineHint"></p>
+    </div>
+
+    <div class="card">
+      <div class="dropzone" data-bind="dropzone" tabindex="0">
+        <input type="file" accept="image/*" capture="environment" hidden data-bind="fileInput">
+        <div class="dropzone-inner">
+          <div class="dz-ico">⌾</div>
+          <strong>拍照或選擇食物照片</strong>
+          <small class="muted">建議從斜上方 45° 拍，並讓碗盤邊緣完整入鏡 — 分量估算靠容器當比例尺</small>
+          <div class="dz-btns">
+            <button class="btn btn-primary" data-act="pick">選擇照片</button>
+            <button class="btn btn-ghost" data-act="camera">開啟相機</button>
+          </div>
+        </div>
+        <img data-bind="preview" alt="預覽" hidden>
+      </div>
+      <div class="camera-live" data-bind="cameraLive" hidden>
+        <video data-bind="video" playsinline muted></video>
+        <div class="camera-btns">
+          <button class="btn btn-primary" data-act="shutter">● 拍攝</button>
+          <button class="btn btn-ghost" data-act="camera-off">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" data-bind="resultCard" hidden>
+      <div class="card-head">
+        <h2>辨識結果</h2>
+        <span class="muted" data-bind="inferMeta"></span>
+      </div>
+      <div data-bind="candidates" class="candidates"></div>
+      <div class="portion" data-bind="portion"></div>
+      <div class="totals" data-bind="totals"></div>
+      <div class="result-actions">
+        <button class="btn btn-ghost" data-act="add-item">＋ 再加一項</button>
+        <button class="btn btn-primary" data-act="save-meal">儲存這一餐</button>
+      </div>
+    </div>
+  </section>
+</template>
+
+<template id="tpl-log">
+  <section class="page">
+    <div class="page-head">
+      <h1>紀錄</h1>
+      <p class="muted">所有飲食與支出紀錄</p>
+    </div>
+    <div class="toolbar">
+      <div class="seg" data-bind="logFilter">
+        <button class="is-active" data-filter="all">全部</button>
+        <button data-filter="meal">飲食</button>
+        <button data-filter="expense">支出</button>
+      </div>
+      <input class="input" type="search" placeholder="搜尋名稱 / 備註" data-bind="logSearch">
+    </div>
+    <div class="card"><div data-bind="logList" class="entry-list"></div></div>
+  </section>
+</template>
+
+<template id="tpl-stats">
+  <section class="page">
+    <div class="page-head"><h1>統計</h1><p class="muted">趨勢與結構分析</p></div>
+    <div class="toolbar">
+      <div class="seg" data-bind="rangeSeg">
+        <button data-range="7">7 天</button>
+        <button class="is-active" data-range="30">30 天</button>
+        <button data-range="90">90 天</button>
+      </div>
+    </div>
+    <div class="card"><div class="card-head"><h2>每日熱量 vs 目標</h2></div><div data-bind="chartKcal"></div></div>
+    <div class="grid-2">
+      <div class="card"><div class="card-head"><h2>三大營養素占比</h2></div><div data-bind="chartMacro"></div></div>
+      <div class="card"><div class="card-head"><h2>支出分類</h2></div><div data-bind="chartSpend"></div></div>
+    </div>
+    <div class="card"><div class="card-head"><h2>吃最多的品項</h2></div><div data-bind="topFoods"></div></div>
+  </section>
+</template>
+
+<template id="tpl-settings">
+  <section class="page">
+    <div class="page-head"><h1>設定</h1><p class="muted">個人資料、目標與模型</p></div>
+
+    <div class="card">
+      <div class="card-head"><h2>身體資料與熱量目標</h2></div>
+      <div class="form-grid" data-bind="profileForm"></div>
+      <div class="tdee-box" data-bind="tdeeBox"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>記帳</h2></div>
+      <div class="form-grid" data-bind="moneyForm"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>模型與隱私</h2></div>
+      <div class="engine-grid" data-bind="engineGrid2"></div>
+      <p class="hint">模型權重由 Hugging Face CDN 下載一次後存進瀏覽器快取，之後離線也能用。照片、推論與所有紀錄都只存在本機 IndexedDB。</p>
+      <div class="row-btns">
+        <button class="btn btn-ghost" data-act="clear-model-cache">清除模型快取</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>資料</h2></div>
+      <div class="row-btns">
+        <button class="btn btn-ghost" data-act="export">匯出 JSON</button>
+        <button class="btn btn-ghost" data-act="import">匯入 JSON</button>
+        <button class="btn btn-danger" data-act="wipe">清空所有資料</button>
+      </div>
+      <p class="hint" data-bind="dataStats"></p>
+    </div>
+  </section>
+</template>
+
+<div class="sheet-root" id="sheet-root" hidden>
+  <div class="sheet-backdrop" data-act="close-sheet"></div>
+  <div class="sheet" role="dialog" aria-modal="true">
+    <div class="sheet-grab"></div>
+    <div class="sheet-head"><h2 id="sheet-title"></h2><button class="icon-btn" data-act="close-sheet" aria-label="關閉">✕</button></div>
+    <div class="sheet-body" id="sheet-body"></div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script type="module" src="./assets/js/app.js"></script>
+<noscript><p style="padding:2rem">這個應用需要 JavaScript。</p></noscript>
+</body>
+</html>

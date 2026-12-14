@@ -1,0 +1,44 @@
+name: Deploy static site to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sanity check — every JS module parses
+        run: |
+          set -euo pipefail
+          for f in $(find assets/js -name '*.js'); do
+            cp "$f" "/tmp/$(basename "$f").mjs"
+            node --check "/tmp/$(basename "$f").mjs"
+            echo "ok  $f"
+          done
+          node -e "JSON.parse(require('fs').readFileSync('data/foods.json','utf8'));console.log('ok  data/foods.json')"
+          node -e "JSON.parse(require('fs').readFileSync('app.webmanifest','utf8'));console.log('ok  app.webmanifest')"
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
