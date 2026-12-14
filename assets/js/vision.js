@@ -2,7 +2,7 @@
  * vision.js — main-thread façade over vision.worker.js.
  */
 
-import { foodPrompts, containerPrompts, fillPrompts, foods, promptFoods, reconcileContainer, defaultPortion } from './nutrition.js';
+import { foodPrompts, containerPrompts, fillPrompts, decoyPrompts, foods, promptFoods, reconcileContainer, defaultPortion } from './nutrition.js';
 
 /**
  * Selectable engine tiers, layered on top of the always-on SigLIP base.
@@ -143,9 +143,90 @@ export function initEngine(engineId, { stallMs = 90000 } = {}) {
         food: foodPrompts(),
         container: containerPrompts().map((c) => c.prompt),
         fill: fillPrompts().map((f) => f.prompt),
+        decoy: decoyPrompts(),
       },
     });
   });
+}
+
+/**
+ * Scan one photo as overlapping tiles and return every region that holds food.
+ *
+ * Costs one image forward per tile -- roughly 0.5 s each on single-threaded
+ * WASM -- so this is a deliberate action, not what every photo goes through.
+ */
+export function scanDishes(blob, { grid = 3, overlap = 0.5 } = {}) {
+  if (!state.ready) return Promise.reject(new Error('模型尚未載入'));
+  const w = ensureWorker();
+  const cp = containerPrompts();
+  const flp = fillPrompts();
+  const table = promptFoods();
+
+  return new Promise((resolve, reject) => {
+    const off = onVision((m) => {
+      if (m.type === 'scan-result') { off(); resolve(shapeScan(m, table)); }
+      else if (m.type === 'error') { off(); reject(new Error(m.message)); }
+    });
+    w.postMessage({ type: 'scan-tiles', blob, grid, overlap, containerPrompts: cp, fillPrompts: flp });
+  });
+}
+
+/**
+ * Turn per-tile scores into a list of dishes.
+ *
+ * Only exact duplicates are removed -- the same food winning several tiles keeps
+ * its best region. Merging *different* labels that are probably one dish was
+ * tried and reverted: on a real tray, one plate of stir-fried cabbage came back
+ * as 泡菜 in one tile and 醃菜／酸菜 in the next, but the rules that merge those
+ * two (same category + adjacent, or one appearing in the other's top three) also
+ * merged the rice bowl with the chicken plate, because 滷味 is in 滷肉飯's top
+ * three and both are category `dish`. IoU cannot separate the cases either: on a
+ * fixed grid at 50% overlap every neighbouring pair sits at about 0.2.
+ *
+ * Showing one dish twice is the better failure. The user deletes the extra with
+ * the ✕ already on each row; losing a dish entirely is unrecoverable without
+ * noticing it is missing, and "list everything on the tray" is the whole point.
+ *
+ * The runner-up foods of each region are carried through as alternatives,
+ * because the measured behaviour is that the right dish is often second or third
+ * (高麗菜 ranked second behind 泡菜) -- that puts the correction one tap away.
+ */
+function shapeScan(m, table, { max = 6 } = {}) {
+  const byFood = new Map();
+  for (const r of m.regions) {
+    if (!r.isFood) continue;
+    const top = r.foods[0];
+    const food = table[top.i];
+    if (!food) continue;
+    const prev = byFood.get(food.id);
+    if (prev && prev.score >= top.score) continue;
+    byFood.set(food.id, {
+      food,
+      score: top.score,
+      region: r.box,
+      container: r.container,
+      fill: r.fill,
+      alternatives: r.foods.map((x) => ({ food: table[x.i], score: x.score })).filter((a) => a.food),
+    });
+  }
+  const sorted = [...byFood.values()].sort((a, b) => b.score - a.score).slice(0, max);
+
+  // Rescale against the best dish in THIS scan. The raw cosine similarities are
+  // around 0.1, and rendering those as a percentage reads as 10% confidence,
+  // which is not what they mean.
+  const best = sorted[0]?.score || 1;
+  const dishes = sorted.map((d) => ({ ...d, score: Math.max(0.05, d.score / best) }));
+
+  return {
+    dishes,
+    meta: {
+      ms: m.ms, grid: m.grid,
+      regions: m.regions.length,
+      foodRegions: m.regions.filter((r) => r.isFood).length,
+      rejected: m.regions.filter((r) => !r.isFood).length,
+      dropped: byFood.size - sorted.length,
+    },
+  };
 }
 
 /** Ask the worker to check every dependency the engine needs. */

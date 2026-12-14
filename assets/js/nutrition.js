@@ -176,6 +176,30 @@ export function fillPrompts() {
   return FILLS.map((f) => ({ id: f.id, prompt: `a photo of ${f.en}` }));
 }
 
+/**
+ * Non-food labels used to reject image regions that contain no food.
+ *
+ * Scoring a crop of a brick wall against food labels alone always returns SOME
+ * food as the winner, so an absolute similarity threshold is a bad gate. Giving
+ * the model somewhere else to put its vote works far better: measured on a real
+ * tray photo, every non-food tile (wall, bare table, signage) picked a decoy and
+ * no food tile did.
+ */
+export const DECOYS = [
+  'a brick wall',
+  'a bare wooden table',
+  'an empty white ceramic plate',
+  'a restaurant interior',
+  'a plastic tray',
+  'a paper sign on a wall',
+  'a hand holding chopsticks',
+  'a blurred out of focus background',
+  'a tiled floor',
+  'a glass window',
+];
+
+export const decoyPrompts = () => DECOYS.map((d) => `a photo of ${d}`);
+
 /* --------------------------- portion -> grams --------------------------- */
 
 /**
