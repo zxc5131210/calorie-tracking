@@ -68,7 +68,7 @@ const USER_TEXT = '列出這張照片裡所有的菜。只回傳 JSON。';
  * provider cannot change what the client sees.
  */
 const PROVIDERS = {
-  async anthropic({ key, model, imageB64, mime, catalog }) {
+  async anthropic({ key, model, imageB64, mime, catalog, tuning }) {
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -79,7 +79,7 @@ const PROVIDERS = {
       body: JSON.stringify({
         model,
         max_tokens: 1200,
-        temperature: 0,
+        ...tuning,
         system: SYSTEM,
         messages: [{
           role: 'user',
@@ -99,7 +99,7 @@ const PROVIDERS = {
     };
   },
 
-  async gemini({ key, model, imageB64, mime, catalog }) {
+  async gemini({ key, model, imageB64, mime, catalog, tuning }) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const res = await fetch(url, {
       method: 'POST',
@@ -117,7 +117,7 @@ const PROVIDERS = {
         // Forces syntactically valid JSON, which removes a whole class of
         // parse failure. The lenient parser below stays anyway, because
         // "valid JSON" and "the shape we asked for" are different promises.
-        generationConfig: { temperature: 0, maxOutputTokens: 1200, responseMimeType: 'application/json' },
+        generationConfig: { ...tuning, maxOutputTokens: 1200, responseMimeType: 'application/json' },
       }),
     });
     const body = await res.json().catch(() => ({}));
@@ -132,6 +132,47 @@ const PROVIDERS = {
     };
   },
 };
+
+/* --------------------- unsupported-parameter healing -------------------- */
+
+/**
+ * Drop a tuning parameter the model refuses, and remember it.
+ *
+ * Within ten minutes of deploying, this proxy was broken twice by the provider's
+ * API moving underneath it: first `claude-sonnet-4-5` was retired, then the
+ * replacement answered `temperature is deprecated for this model`. Hardcoding
+ * around each one in turn is a losing game, so the same self-heal applies --
+ * read what the provider says, drop the named parameter, retry once, remember.
+ *
+ * Only these three can be dropped. Matching the error text alone would let an
+ * unrelated message talk the proxy into silently omitting something that
+ * matters, so the allowlist is the real guard and the regex only chooses within
+ * it.
+ */
+const TUNABLE = ['temperature', 'top_p', 'top_k'];
+const DEFAULT_TUNING = { temperature: 0 };
+const UNSUPPORTED_RE = /[`'"]?(\w+)[`'"]?\s+(?:is|are)\s+(?:deprecated|not supported|unsupported|no longer supported)/i;
+
+/** model -> params this model has already refused */
+const droppedParams = new Map();
+/** Exported so tests can reset the memo between cases. */
+export const __droppedParams = droppedParams;
+
+function tuningFor(model) {
+  const dropped = droppedParams.get(model);
+  if (!dropped) return { ...DEFAULT_TUNING };
+  return Object.fromEntries(Object.entries(DEFAULT_TUNING).filter(([k]) => !dropped.has(k)));
+}
+
+/** Returns the parameter name to drop, or null if this error is something else. */
+function unsupportedParam(message, model) {
+  const m = UNSUPPORTED_RE.exec(message || '');
+  if (!m) return null;
+  const name = m[1].toLowerCase();
+  if (!TUNABLE.includes(name)) return null;
+  if (droppedParams.get(model)?.has(name)) return null;   // already dropped; not this
+  return name;
+}
 
 class ProviderError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -208,16 +249,35 @@ async function listGeminiModels(key) {
  * guessing from a status code would catch unrelated 404s too.
  */
 async function callProvider(provider, env, args) {
-  const model = await resolveModel(provider, env);
-  try {
-    return { out: await PROVIDERS[provider.name]({ ...provider, model, ...args }), model };
-  } catch (e) {
-    if (env.MODEL || !RETIRED_RE.test(e.message || '')) throw e;
-    modelCache.delete(provider.name);
-    const fresh = await resolveModel(provider, env);
-    if (fresh === model) throw e;
-    return { out: await PROVIDERS[provider.name]({ ...provider, model: fresh, ...args }), model: fresh };
+  let model = await resolveModel(provider, env);
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const out = await PROVIDERS[provider.name]({ ...provider, model, ...args, tuning: tuningFor(model) });
+      return { out, model };
+    } catch (e) {
+      const msg = e.message || '';
+
+      // The provider refused a tuning parameter: drop it and go again.
+      const param = unsupportedParam(msg, model);
+      if (param) {
+        if (!droppedParams.has(model)) droppedParams.set(model, new Set());
+        droppedParams.get(model).add(param);
+        continue;
+      }
+
+      // The model is gone: re-discover, unless an id was pinned by hand or the
+      // fresh lookup hands back the same one, in which case retrying is futile.
+      if (!env.MODEL && RETIRED_RE.test(msg)) {
+        modelCache.delete(provider.name);
+        const fresh = await resolveModel(provider, env);
+        if (fresh !== model) { model = fresh; continue; }
+      }
+
+      throw e;
+    }
   }
+  throw new ProviderError(502, '供應商連續拒絕了多個請求參數，請在 wrangler.toml 指定 MODEL');
 }
 
 /* -------------------------------- helpers -------------------------------- */
