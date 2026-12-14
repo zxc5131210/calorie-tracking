@@ -136,13 +136,6 @@
         <button class="btn btn-ghost" data-act="camera">開啟相機</button>
         <button class="btn btn-primary" data-act="reanalyze" data-bind="reanalyzeBtn" hidden>重新辨識</button>
       </div>
-      <div class="camera-live" data-bind="cameraLive" hidden>
-        <video data-bind="video" playsinline muted></video>
-        <div class="camera-btns">
-          <button class="btn btn-primary" data-act="shutter">● 拍攝</button>
-          <button class="btn btn-ghost" data-act="camera-off">取消</button>
-        </div>
-      </div>
     </div>
 
     <div class="card" data-bind="resultCard" hidden>
@@ -263,6 +256,21 @@
     </div>
     <button class="btn btn-primary btn-lg" id="signin-go">開始記錄</button>
     <p class="hint" id="signin-note"></p>
+  </div>
+</div>
+
+<!-- Full-screen camera. Deliberately NOT inside the photo card: .card sets
+     backdrop-filter, which makes it the containing block for fixed-position
+     descendants, so a fixed overlay nested in it would be clipped to the card
+     instead of covering the viewport. -->
+<div id="camera-root" hidden>
+  <video id="camera-video" playsinline muted></video>
+  <div class="cam-bar cam-top">
+    <button class="cam-x" id="camera-close" aria-label="關閉相機">✕</button>
+    <span class="cam-hint">讓碗盤邊緣完整入鏡</span>
+  </div>
+  <div class="cam-bar cam-bottom">
+    <button class="cam-shutter" id="camera-shutter" aria-label="拍攝"><span></span></button>
   </div>
 </div>
 
