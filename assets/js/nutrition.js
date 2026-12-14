@@ -86,12 +86,37 @@ export const foods = () => (_base ? [..._custom, ..._base] : []);
 /**
  * Only the shipped rows, in file order. The zero-shot prompt list is built from
  * these, so anything that maps a model score back to a food MUST index into
- * this and not into foods() -- custom rows are prepended there and would shift
- * every index by the number of foods the user has added.
+ * promptFoods() and not into foods() -- custom rows are prepended there and
+ * would shift every index by the number of foods the user has added.
  */
 export const baseFoods = () => _base || [];
 
 export const getFood = (id) => (_byId ? _byId.get(id) : undefined);
+
+/**
+ * Which rows the recogniser scores against.
+ *
+ * SigLIP runs the TEXT encoder once per candidate label, so inference cost is
+ * linear in the size of this list while the image encoder runs once. The table
+ * has grown past 500 rows, and scoring all of them would make every photo
+ * noticeably slower on a device without WebGPU (single-threaded WASM, because
+ * GitHub Pages cannot send the COOP/COEP headers that unlock threads).
+ *
+ * So by default only the curated `core` set is scored -- the common items that
+ * cover most meals -- and the rest of the table stays fully available for
+ * search and manual entry. 'full' is offered as a setting for anyone on a fast
+ * machine who would rather have the breadth.
+ */
+let _scope = 'core';
+export const setRecogniseScope = (s) => { _scope = s === 'full' ? 'full' : 'core'; };
+export const recogniseScope = () => _scope;
+
+export function promptFoods() {
+  const all = baseFoods();
+  if (_scope === 'full') return all;
+  const core = all.filter((f) => f.core);
+  return core.length ? core : all;
+}
 
 export function setCustomFoods(list) {
   _custom = Array.isArray(list) ? list : [];
@@ -135,9 +160,9 @@ export function makeCustomFood({ name, kcal, basis = 'per100', serveGrams = 300,
   };
 }
 
-/** Zero-shot prompts, one per shipped food, in baseFoods() order. */
+/** Zero-shot prompts, one per candidate food, in promptFoods() order. */
 export function foodPrompts() {
-  return baseFoods().map((f) => `a close up photo of ${f.en}`);
+  return promptFoods().map((f) => `a close up photo of ${f.en}`);
 }
 
 export function containerPrompts() {

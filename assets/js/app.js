@@ -54,6 +54,7 @@ async function loadState() {
   S.profile = { ...N.DEFAULT_PROFILE, ...(await db.getKV('profile', {})) };
   S.engineId = await db.getKV('engineId', 'none');
   S.engineCached = await db.getKV('engineCached', null);
+  N.setRecogniseScope(await db.getKV('recogniseScope', 'core'));
   N.setCustomFoods(await db.getKV('customFoods', []));
   const theme = await db.getKV('theme', 'dark');
   document.body.dataset.theme = theme;
@@ -1140,6 +1141,22 @@ RENDERERS.settings = (b, root) => {
   renderEngineGrid(b.engineGrid);
   paintEngineCard(b);
   paintProgress(b);
+
+  const paintScope = () => {
+    const n = N.promptFoods().length, total = N.baseFoods().length;
+    b.scopeSelect.value = N.recogniseScope();
+    b.scopeHint.textContent =
+      `目前每張照片會比對 ${n} 個品項（資料庫共 ${total} 項，另有自訂品項可手動選）。`
+      + 'SigLIP 每個候選標籤都要跑一次文字編碼，所以這個數字直接決定辨識速度；'
+      + '沒有 WebGPU 的裝置退回單執行緒 WASM，選「完整」會明顯變慢。';
+  };
+  paintScope();
+  b.scopeSelect.addEventListener('change', async () => {
+    N.setRecogniseScope(b.scopeSelect.value);
+    await db.setKV('recogniseScope', b.scopeSelect.value);
+    paintScope();
+    toast('已更新比對範圍', 'ok');
+  });
 
   const paintCustom = () => {
     const list = N.customFoods();
