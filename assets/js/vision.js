@@ -2,7 +2,7 @@
  * vision.js — main-thread façade over vision.worker.js.
  */
 
-import { foodPrompts, containerPrompts, fillPrompts, foods, reconcileContainer, defaultPortion } from './nutrition.js';
+import { foodPrompts, containerPrompts, fillPrompts, foods, baseFoods, reconcileContainer, defaultPortion } from './nutrition.js';
 
 /** Selectable engine tiers. Each one is layered on top of the always-on SigLIP base. */
 export const ENGINES = [
@@ -112,7 +112,9 @@ export function analyzePhoto(blob) {
 
 /** Turn raw worker scores into candidate foods + a starting portion guess. */
 function shape(m, fp) {
-  const table = foods();
+  const table = baseFoods();   // the prompt list was built from these, in this
+                               // order; foods() prepends the user's custom rows
+                               // and would shift every index.
   let candidates = m.foods.map((x) => ({ food: table[x.i], score: x.score })).filter((c) => c.food);
 
   // VLM override: if its dish name matches a table row better than SigLIP's top
