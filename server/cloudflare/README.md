@@ -71,6 +71,34 @@ npx wrangler@latest deploy
 
 印出的網址像 `https://kcal-vision-proxy.<你的子網域>.workers.dev`。把它和 `APP_TOKEN` 貼進 app 的**設定 → 雲端辨識**，按「儲存並測試」。
 
+#### workers.dev 子網域是帳號層級且全域唯一
+
+第一次部署會要你註冊一個，之後**所有** Worker 都掛在 `<subdomain>.workers.dev` 底下，不好更改。短名早就被搶光（`ianwu`、`y`、`no` 實測都不可用），加一個組合字才過得了。
+
+#### 新子網域的 TLS 憑證要等幾分鐘
+
+部署成功後立刻連線會得到：
+
+```
+curl: (35) error:0A000410:SSL routines::sslv3 alert handshake failure
+```
+
+**這不是網路不通，也不是 Worker 壞掉。** DNS 解析成功、TCP 三毫秒就連上，卡的是 TLS —— Cloudflare 還在簽發這個新主機名的憑證。實測約 2.5 分鐘後好。看到 `curl: (35)` 就是等，不要去改設定。
+
+#### 部署後先確認 secret 真的在
+
+`wrangler deploy` 會列出綁定。如果只看到 `ALLOWED_ORIGIN`、沒有 `APP_TOKEN` 與金鑰，代表 secret 還沒設 —— 這時 Worker 會對**每一個**請求回 401，因為比對的目標是空字串。
+
+```
+Your Worker has access to the following bindings:
+Binding                                               Resource
+env.ALLOWED_ORIGIN ("https://...")                    Environment Variable
+env.APP_TOKEN                                         Secret            ← 要有這兩行
+env.GEMINI_API_KEY                                    Secret
+```
+
+secret 設好後**不需要重新 deploy**，立即生效。
+
 ### 不想用互動登入（CI 或純腳本）
 
 改用 API token，完全不經過 OAuth：

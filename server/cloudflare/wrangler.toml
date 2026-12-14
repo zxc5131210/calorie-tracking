@@ -2,6 +2,16 @@ name = "kcal-vision-proxy"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 
+# Both of these default to true and wrangler warns about it on every deploy, so
+# they are set explicitly.
+#
+# preview_urls = false matters: left on, every deployed VERSION also gets its own
+# public hostname (<version>-kcal-vision-proxy.<subdomain>.workers.dev). For an
+# endpoint whose only gate is a bearer token, that is extra public surface with
+# nothing to gain -- the app only ever calls the stable URL.
+workers_dev = true
+preview_urls = false
+
 # Keep the free plan's limits in mind rather than discovering them in production:
 # 100k requests/day and 10 ms CPU each. This worker forwards the base64 image
 # without decoding it, so almost all of its wall time is waiting on the provider,
