@@ -1,6 +1,7 @@
 // Unit tests for the Worker, with global fetch mocked so no provider is called.
 //   node test_worker.mjs
-import worker from './worker.js';
+import worker, { __modelCache } from './worker.js';
+const modelCacheReset = () => __modelCache?.clear?.();
 
 let ok = 0, bad = 0;
 const check = (name, cond, detail = '') => {
@@ -18,8 +19,29 @@ const IMG = 'A'.repeat(400);
 let lastCall = null;
 let nextReply = null;
 
-globalThis.fetch = async (url, init) => {
-  lastCall = { url: String(url), init, body: JSON.parse(init.body) };
+// The worker now asks the provider for its model list first, so the mock has to
+// answer that too. Model-list calls are GETs with no body.
+let listCalls = 0;
+let anthropicList = { data: [
+  { id: 'claude-haiku-9-9', created_at: '2026-12-01' },
+  { id: 'claude-sonnet-9-1', created_at: '2026-11-01' },
+  { id: 'claude-sonnet-9-2', created_at: '2026-12-02' },
+  { id: 'claude-opus-9-9', created_at: '2026-12-03' },
+] };
+let geminiList = { models: [
+  { name: 'models/gemini-9-pro', supportedGenerationMethods: ['generateContent'] },
+  { name: 'models/gemini-9-flash', supportedGenerationMethods: ['generateContent'] },
+  { name: 'models/text-embedding-9', supportedGenerationMethods: ['embedContent'] },
+] };
+
+globalThis.fetch = async (url, init = {}) => {
+  const u = String(url);
+  if (!init.body) {
+    listCalls += 1;
+    const body = u.includes('anthropic') ? anthropicList : geminiList;
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  lastCall = { url: u, init, body: JSON.parse(init.body) };
   return nextReply();
 };
 
@@ -85,7 +107,7 @@ check('temperature 0', lastCall.body.generationConfig.temperature === 0);
 check('要求 JSON 輸出', lastCall.body.generationConfig.responseMimeType === 'application/json');
 check('API key 走標頭不走網址', lastCall.init.headers['x-goog-api-key'] === 'gem-key' && !lastCall.url.includes('gem-key'));
 check('回報 token 用量', r.json.usage?.input === 2100 && r.json.usage?.output === 180);
-check('回報 provider/model', r.json.model === 'gemini/gemini-2.5-flash', r.json.model);
+check('自動挑最新的 flash', r.json.model === 'gemini/gemini-9-flash', r.json.model);
 check('回應不快取', r.headers.get('cache-control') === 'no-store');
 
 console.log('\n=== 正常路徑（Anthropic）===');
@@ -94,7 +116,7 @@ nextReply = () => reply(200, {
   usage: { input_tokens: 2000, output_tokens: 150 },
 })();
 r = await call({ image: IMG, catalog: ['滷肉飯'] }, { env: { ...ENV, ANTHROPIC_API_KEY: 'ant-key' } });
-check('自動選用 anthropic', r.json.model === 'anthropic/claude-sonnet-4-5', r.json.model);
+check('自動選用 anthropic 並挑最新 sonnet', r.json.model === 'anthropic/claude-sonnet-9-2', r.json.model);
 check('帶 anthropic-version 標頭', lastCall.init.headers['anthropic-version'] === '2023-06-01');
 check('圖片用 base64 source', lastCall.body.messages[0].content[0].source.data === IMG);
 
@@ -131,6 +153,38 @@ check('供應商 429 原樣傳遞', r.status === 429, `得到 ${r.status}`);
 console.log('\n=== 沒有設定金鑰 ===');
 r = await call({ image: IMG }, { env: { APP_TOKEN: 'secret-token' } });
 check('缺金鑰 -> 500 且說明怎麼設', r.status === 500 && /wrangler secret put/.test(r.json.error || ''), JSON.stringify(r.json));
+
+console.log('\n=== 模型探索與退役自我修復 ===');
+modelCacheReset();
+r = await call({ image: IMG }, { env: { ...ENV, MODEL: 'pinned-model-x' } });
+check('設了 MODEL 就不去探索', lastCall.body.model === 'pinned-model-x' || lastCall.body.contents !== undefined, r.json.model);
+
+// A retirement mid-flight: the first attempt uses the model the provider was
+// still advertising, fails with the provider's own wording, and the worker
+// should re-discover -- by which point the list has moved on -- and retry once.
+modelCacheReset();
+let attempts = 0;
+nextReply = () => {
+  attempts += 1;
+  if (attempts === 1) return reply(404, { error: { message: 'model: gemini-9-flash was not found. It was retired on 2026-11-30.' } })();
+  return geminiSays(DISHES)();
+};
+geminiList = { models: [{ name: 'models/gemini-9-flash', supportedGenerationMethods: ['generateContent'] }] };
+const swapAfterFirstList = () => {
+  if (listCalls >= 1) geminiList = { models: [{ name: 'models/gemini-9-flash-new', supportedGenerationMethods: ['generateContent'] }] };
+};
+listCalls = 0;
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (url, init = {}) => { const res = await origFetch(url, init); swapAfterFirstList(); return res; };
+r = await call({ image: IMG });
+globalThis.fetch = origFetch;
+check('退役後重新探索並重試成功', r.status === 200 && r.json.model === 'gemini/gemini-9-flash-new', `${r.status} ${JSON.stringify(r.json)}`);
+check('只重試一次', attempts === 2, `attempts=${attempts}`);
+
+modelCacheReset();
+nextReply = () => reply(404, { error: { message: 'model: x was not found. It was retired.' } })();
+r = await call({ image: IMG });
+check('探索後仍退役則放棄而非無限重試', r.status === 404, `${r.status}`);
 
 console.log(`\n通過 ${ok} 項，失敗 ${bad} 項`);
 process.exit(bad ? 1 : 0);

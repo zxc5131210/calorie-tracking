@@ -137,25 +137,102 @@ class ProviderError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
+/* --------------------------- model discovery ---------------------------- */
+
+/**
+ * Ask the provider which models it has, instead of hardcoding an id.
+ *
+ * A pinned id rots: `claude-sonnet-4-5` was retired on 2026-11-30 and the proxy
+ * started failing with "model was not found" even though the key was perfectly
+ * good. There is no version of that bug worth keeping -- the provider is the
+ * only authority on what it currently serves, and it will answer for free.
+ *
+ * Cached per isolate, so this costs one extra request per cold start, and
+ * invalidated when a call comes back saying the model is gone (see callProvider),
+ * which is how a retirement mid-deployment heals itself.
+ */
+const modelCache = new Map();
+/** Exported so tests can reset discovery between cases. */
+export const __modelCache = modelCache;
+
+const RETIRED_RE = /not[_ ]?found|was retired|deprecat|does not exist|invalid[_ ]?model/i;
+
+async function resolveModel(provider, env) {
+  if (env.MODEL) return env.MODEL;
+  const cached = modelCache.get(provider.name);
+  if (cached) return cached;
+
+  const picked = provider.name === 'anthropic'
+    ? await listAnthropicModels(provider.key)
+    : await listGeminiModels(provider.key);
+  if (!picked) throw new ProviderError(502, `${provider.name} 沒有回報任何可用的視覺模型，請在 wrangler.toml 設 MODEL`);
+  modelCache.set(provider.name, picked);
+  return picked;
+}
+
+/** Newest first within the preferred family. Anthropic does not flag vision in
+ *  the list, but every current Claude accepts images. */
+async function listAnthropicModels(key) {
+  const res = await fetch('https://api.anthropic.com/v1/models?limit=100', {
+    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ProviderError(res.status, body?.error?.message || `無法列出模型 (HTTP ${res.status})`);
+  const models = (body.data || []).filter((m) => m?.id);
+  const rank = (id) => (
+    /sonnet/i.test(id) ? 0 : /opus/i.test(id) ? 1 : /haiku/i.test(id) ? 2 : 3
+  );
+  models.sort((a, b) => rank(a.id) - rank(b.id)
+    || String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    || b.id.localeCompare(a.id));
+  return models[0]?.id || null;
+}
+
+async function listGeminiModels(key) {
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', {
+    headers: { 'x-goog-api-key': key },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ProviderError(res.status, body?.error?.message || `無法列出模型 (HTTP ${res.status})`);
+  const models = (body.models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+    // Exclude the lines that cannot take an image at all.
+    .filter((m) => !/embedding|aqa|imagen|veo|tts/i.test(m.name || ''));
+  const rank = (n) => (/flash/i.test(n) ? 0 : /pro/i.test(n) ? 1 : 2);
+  models.sort((a, b) => rank(a.name) - rank(b.name) || b.name.localeCompare(a.name));
+  return models[0]?.name?.replace(/^models\//, '') || null;
+}
+
+/**
+ * One retry after a retirement. The provider's own error text is the signal --
+ * guessing from a status code would catch unrelated 404s too.
+ */
+async function callProvider(provider, env, args) {
+  const model = await resolveModel(provider, env);
+  try {
+    return { out: await PROVIDERS[provider.name]({ ...provider, model, ...args }), model };
+  } catch (e) {
+    if (env.MODEL || !RETIRED_RE.test(e.message || '')) throw e;
+    modelCache.delete(provider.name);
+    const fresh = await resolveModel(provider, env);
+    if (fresh === model) throw e;
+    return { out: await PROVIDERS[provider.name]({ ...provider, model: fresh, ...args }), model: fresh };
+  }
+}
+
 /* -------------------------------- helpers -------------------------------- */
 
 function pickProvider(env) {
   if (env.PROVIDER === 'anthropic' || (!env.PROVIDER && env.ANTHROPIC_API_KEY)) {
     if (!env.ANTHROPIC_API_KEY) throw new ProviderError(500, '未設定 ANTHROPIC_API_KEY');
-    return {
-      name: 'anthropic',
-      key: env.ANTHROPIC_API_KEY,
-      model: env.MODEL || 'claude-sonnet-4-5',
-    };
+    // No default model id on purpose -- see resolveModel(). Pinning one here is
+    // what broke when claude-sonnet-4-5 was retired.
+    return { name: 'anthropic', key: env.ANTHROPIC_API_KEY };
   }
   if (!env.GEMINI_API_KEY) {
     throw new ProviderError(500, '未設定任何模型金鑰：請用 wrangler secret put 設 GEMINI_API_KEY 或 ANTHROPIC_API_KEY');
   }
-  return {
-    name: 'gemini',
-    key: env.GEMINI_API_KEY,
-    model: env.MODEL || 'gemini-2.5-flash',
-  };
+  return { name: 'gemini', key: env.GEMINI_API_KEY };
 }
 
 /** Constant-time compare: a timing oracle on a bearer token is cheap to avoid. */
@@ -223,10 +300,10 @@ export default {
     const catalog = (Array.isArray(payload.catalog) ? payload.catalog : []).slice(0, 800).map(String);
 
     const t0 = Date.now();
-    let provider, out;
+    let provider, out, model;
     try {
       provider = pickProvider(env);
-      out = await PROVIDERS[provider.name]({ ...provider, imageB64, mime, catalog });
+      ({ out, model } = await callProvider(provider, env, { imageB64, mime, catalog }));
     } catch (e) {
       const status = e instanceof ProviderError ? e.status : 502;
       return json(env, status === 401 || status === 403 ? 502 : status, {
@@ -263,7 +340,7 @@ export default {
 
     return json(env, 200, {
       dishes,
-      model: `${provider.name}/${provider.model}`,
+      model: `${provider.name}/${model}`,
       ms: Date.now() - t0,
       usage: out.usage,
     });

@@ -29,8 +29,12 @@ ALLOWED_ORIGIN = "https://zxc5131210.github.io"
 # present, otherwise GEMINI_API_KEY.
 # PROVIDER = "gemini"
 
-# Override the model. Defaults: gemini-2.5-flash / claude-sonnet-4-5
-# MODEL = "gemini-2.5-flash"
+# Pin a model id. Normally leave this UNSET: the worker asks the provider which
+# models it currently serves and picks the newest of the preferred family. A
+# hardcoded id rots -- claude-sonnet-4-5 was retired on 2026-11-30 and every
+# request started failing with "model was not found" despite a valid key.
+# Set this only to force a specific model.
+# MODEL = "..." 
 
 # Secrets are NOT set here -- they would end up in git. Set them with:
 #   npx wrangler secret put APP_TOKEN
