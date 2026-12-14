@@ -149,6 +149,83 @@ export function initEngine(engineId, { stallMs = 90000 } = {}) {
   });
 }
 
+/* ------------------------------ cloud engine ---------------------------- */
+
+const cloud = { endpoint: null, token: null };
+
+export function setCloud({ endpoint, token }) {
+  cloud.endpoint = (endpoint || '').trim() || null;
+  cloud.token = (token || '').trim() || null;
+}
+export const cloudReady = () => !!(cloud.endpoint && cloud.token);
+
+const blobToBase64 = (blob) => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => res(String(r.result).split(',')[1]);
+  r.onerror = () => rej(new Error('無法讀取照片'));
+  r.readAsDataURL(blob);
+});
+
+/**
+ * Recognise via the Lambda proxy.
+ *
+ * The remote model is asked ONLY to name each dish and judge its container and
+ * fill -- grams and calories still come from the local calibrated model and the
+ * per-100 g table. Letting a language model return calories would swap measured
+ * arithmetic for a guess, which is the thing this app is built to avoid.
+ *
+ * Every returned dish is matched back onto a row of foods.json, because that row
+ * is where the nutrition comes from. A dish with no match is reported rather
+ * than silently attached to a near-miss row whose numbers would then be applied.
+ */
+export async function analyzeRemote(blob, { catalog, timeoutMs = 60000 } = {}) {
+  if (!cloudReady()) throw new Error('尚未設定雲端端點與 token');
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  let data;
+  try {
+    const res = await fetch(cloud.endpoint, {
+      method: 'POST',
+      signal: ctl.signal,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cloud.token}` },
+      body: JSON.stringify({
+        image: await blobToBase64(blob),
+        mime: blob.type || 'image/jpeg',
+        catalog: catalog ?? foods().map((f) => f.zh),
+      }),
+    });
+    data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  } catch (e) {
+    throw new Error(e.name === 'AbortError' ? '雲端辨識逾時' : (e.message || String(e)));
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const unmatched = [];
+  const dishes = [];
+  for (const d of data.dishes || []) {
+    const food = (d.catalog && byExactName(d.catalog)) || matchFood(d.name) || null;
+    if (!food) { unmatched.push(d.name || d.catalog || '?'); continue; }
+    dishes.push({
+      food,
+      score: 1,
+      remoteName: d.name,
+      note: d.note || '',
+      container: reconcileContainer(food, d.container) || defaultPortion(food).container,
+      fill: d.fill || defaultPortion(food).fill,
+      servings: d.servings || 1,
+    });
+  }
+  return {
+    dishes,
+    unmatched,
+    meta: { ms: data.ms, model: data.model, usage: data.usage, remote: true },
+  };
+}
+
+const byExactName = (zh) => foods().find((f) => f.zh === zh) || null;
+
 /**
  * Scan one photo as overlapping tiles and return every region that holds food.
  *

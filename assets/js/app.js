@@ -4,7 +4,7 @@
 
 import * as db from './db.js';
 import * as N from './nutrition.js';
-import { ENGINES, initEngine, analyzePhoto, scanDishes, onVision, visionState, clearModelCache, runSelftest, matchFood } from './vision.js';
+import { ENGINES, initEngine, analyzePhoto, scanDishes, analyzeRemote, setCloud, cloudReady, onVision, visionState, clearModelCache, runSelftest, matchFood } from './vision.js';
 import { barChart, stackedBar, rankList, emptyBox, ringDash } from './charts.js';
 
 /* ------------------------------ utilities ------------------------------ */
@@ -82,6 +82,8 @@ async function loadState() {
   S.engineId = await db.getKV('engineId', 'none');
   S.engineCached = await db.getKV('engineCached', null);
   N.setRecogniseScope(await db.getKV('recogniseScope', 'core'));
+  // Persisted so it survives every reload -- this is the "permanent login".
+  setCloud(await db.getKV('cloud', {}));
 
   // An attempt marker still present means the previous load never returned --
   // the page died while the runtime was allocating the model. Do not auto-retry.
@@ -293,6 +295,7 @@ RENDERERS.scan = (b, root) => {
     if (act === 'shutter') await shutter(b);
     if (act === 'reanalyze') await runAnalysis(b);
     if (act === 'scan-dishes') await runDishScan(b);
+    if (act === 'cloud-analyze') await runCloudScan(b);
     if (act === 'add-item') addItemSheet(b);
     if (act === 'save-meal') await saveMealSheet();
   });
@@ -318,6 +321,7 @@ function showPreview(b) {
   b.dropzone.classList.add('has-img');
   if (b.reanalyzeBtn) b.reanalyzeBtn.hidden = false;
   if (b.scanBtn) b.scanBtn.hidden = false;
+  if (b.cloudBtn) b.cloudBtn.hidden = !cloudReady();
 }
 
 /**
@@ -673,7 +677,8 @@ async function runAnalysis(b) {
 function renderResults(b) {
   const m = S.scan.meta || {};
   b.resultCard.hidden = false;
-  b.inferMeta.textContent = m.ms ? `${m.ms} ms · ${m.device === 'webgpu' ? 'WebGPU' : 'CPU'} · ${m.engine || ''}` : '';
+  const where = m.device === 'webgpu' ? 'WebGPU' : m.device === 'wasm' ? 'CPU' : (m.device || '');
+  b.inferMeta.textContent = m.ms ? `${m.ms} ms · ${where} · ${m.engine || ''}` : '';
   b.candidates.innerHTML = '';
   b.portion.innerHTML = S.scan.items.map((it, idx) => itemBlockHTML(it, idx)).join('');
   wireItemBlocks(b);
@@ -1141,6 +1146,55 @@ function mountCustomFood(domId, onCreated) {
   });
 }
 
+/**
+ * Recognise through the Lambda proxy.
+ *
+ * This replaces the identification step only. Grams still come from the
+ * container/fill geometry and calories from foods.json, so the calibrated part
+ * of the app is untouched and a remote outage degrades to the local engine
+ * rather than to nothing.
+ */
+async function runCloudScan(b) {
+  if (!S.scan.blob) { toast('請先選一張照片', 'err'); return; }
+  if (!cloudReady()) { toast('請先在設定頁填入端點與 token', 'err'); return; }
+  const bb = bindsOf($('#view'));
+  bb.resultCard.hidden = false;
+  bb.candidates.innerHTML = `<div class="empty"><span class="e-ico">☁</span>雲端辨識中…</div>`;
+  bb.portion.innerHTML = ''; bb.totals.innerHTML = '';
+  try {
+    const { dishes, unmatched, meta } = await analyzeRemote(S.scan.blob);
+    if (!dishes.length) {
+      bb.candidates.innerHTML = emptyBox(
+        unmatched.length
+          ? `雲端讀到「${unmatched.join('、')}」，但資料庫沒有對應品項。可以在「再加一項」裡自己新增。`
+          : '雲端沒有辨識到食物', '☁');
+      return;
+    }
+    S.scan.items = dishes.map((d) => ({
+      food: d.food,
+      score: 1,
+      remoteName: d.remoteName,
+      note: d.note,
+      portion: { container: d.container, fill: d.fill, servings: d.servings },
+      alternatives: [{ food: d.food, score: 1 }],
+    }));
+    const usage = meta.usage?.input ? `，用掉 ${meta.usage.input}+${meta.usage.output} tokens` : '';
+    S.scan.meta = {
+      ms: meta.ms,
+      device: '雲端',
+      engine: (meta.model || '').split('.').pop() || 'bedrock',
+      scanNote: `雲端辨識出 ${dishes.length} 道菜${usage}。`
+        + (unmatched.length ? `另外讀到「${unmatched.join('、')}」但資料庫沒有對應品項，沒有列入 —— 硬套相近品項會把錯的營養值算進去。` : '')
+        + '分量與熱量仍由本機的容器幾何與營養表計算，模型只負責認菜。'
+        + dishes.filter((d) => d.note).map((d) => `<br>· ${esc(d.food.zh)}：${esc(d.note)}`).join(''),
+    };
+    renderResults(bindsOf($('#view')));
+  } catch (e) {
+    bb.candidates.innerHTML = emptyBox(`雲端辨識失敗：${e.message}`, '⚠');
+    toast(`雲端失敗，可改用本機引擎：${e.message}`, 'err');
+  }
+}
+
 /* -------------------------- manual entry sheets ------------------------- */
 
 function manualMealSheet() {
@@ -1380,6 +1434,21 @@ RENDERERS.settings = (b, root) => {
     }
   });
 
+  const paintCloud = async () => {
+    const cfg = await db.getKV('cloud', {});
+    b.cloudEndpoint.value = cfg.endpoint || '';
+    b.cloudToken.value = cfg.token || '';
+    const on = cloudReady();
+    b.cloudChip.textContent = on ? '已設定' : '未設定';
+    b.cloudChip.className = on ? 'chip ok' : 'chip';
+    b.cloudHint.innerHTML = on
+      ? '拍照頁會出現「☁ 雲端辨識」按鈕。模型只負責認菜，分量與熱量仍由本機計算。'
+        + '<br><b>照片會上傳到你自己的 AWS 處理</b> —— 本機引擎仍可用，兩者隨時可切換。'
+      : '先在專案的 <code>server/</code> 跑 <code>./deploy.sh</code>，它會印出端點與 token，貼進上面兩格。'
+        + '<br>token 只存在這台裝置的瀏覽器裡，不會進 git、也不在公開網站的程式碼中。';
+  };
+  paintCloud();
+
   const paintCustom = () => {
     const list = N.customFoods();
     b.customCount.textContent = list.length ? `${list.length} 項` : '';
@@ -1436,6 +1505,35 @@ RENDERERS.settings = (b, root) => {
       await db.wipe(); await loadState(); toast('已清空', 'ok'); go('today');
     }
     if (act === 'clear-model-cache') { clearModelCache(); toast('已送出清除快取'); }
+    if (act === 'cloud-save') {
+      const endpoint = b.cloudEndpoint.value.trim();
+      const token = b.cloudToken.value.trim();
+      if (!/^https:\/\/.+/.test(endpoint)) { toast('端點必須是 https:// 開頭的網址', 'err'); return; }
+      if (!token) { toast('請填入 token', 'err'); return; }
+      setCloud({ endpoint, token });
+      await db.setKV('cloud', { endpoint, token });
+      await paintCloud();
+      b.cloudHint.innerHTML = '測試中…';
+      // A 1x1 JPEG: enough to prove the URL, CORS and the token without paying
+      // for a real recognition.
+      try {
+        const px = await drawToBlob(1, 1, (ctx) => { ctx.fillStyle = '#888'; ctx.fillRect(0, 0, 1, 1); });
+        await analyzeRemote(px, { catalog: ['白飯'], timeoutMs: 45000 });
+        b.cloudHint.innerHTML = '<b style="color:var(--accent)">連線成功</b> —— 端點、CORS 與 token 都正確。';
+        toast('雲端連線成功', 'ok');
+      } catch (e) {
+        b.cloudHint.innerHTML = `<b style="color:var(--danger)">測試失敗：${esc(e.message)}</b>`
+          + '<br>401 代表 token 不對；403 代表該 AWS 帳號還沒開通那個 Bedrock 模型；'
+          + 'CORS 或 Failed to fetch 代表端點的 AllowOrigins 沒包含這個網域。';
+        toast(`測試失敗：${e.message}`, 'err');
+      }
+    }
+    if (act === 'cloud-clear') {
+      setCloud({});
+      await db.setKV('cloud', {});
+      await paintCloud();
+      toast('已清除雲端設定', 'ok');
+    }
     if (act === 'selftest') {
       b.selftestOut.innerHTML = '<p class="hint">檢測中…（最多約 20 秒）</p>';
       runSelftest();
