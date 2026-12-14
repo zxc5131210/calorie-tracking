@@ -264,11 +264,20 @@ input,select,textarea{font-family:inherit;font-size:1rem;color:inherit}
 .dropzone-inner{display:flex;flex-direction:column;align-items:center;gap:8px;padding:28px 20px;text-align:center}
 .dropzone-inner small{max-width:38ch}
 .dz-ico{font-size:2.4rem;color:var(--accent);line-height:1}
-.dz-btns{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap;justify-content:center}
-.dropzone img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.dropzone.has-img .dropzone-inner{
-  position:relative;z-index:2;background:color-mix(in srgb,#000 55%,transparent);
-  border-radius:var(--r-md);backdrop-filter:blur(6px);color:#fff;
+.dz-btns{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap;justify-content:center}
+.dz-btns .btn{flex:1;min-width:130px}
+
+/* With a photo loaded the dropzone becomes a plain frame around it. The photo
+   is shown whole (contain, not cover) because the user has to be able to see
+   the rim of the bowl or plate -- that container is the scale reference the
+   whole portion estimate rests on, and cropping it away defeats the point. */
+.dropzone.has-img{
+  border-style:solid;border-color:var(--stroke);
+  min-height:0;background:#0a0d11;display:block;
+}
+.dropzone.has-img .dropzone-inner{display:none}
+.dropzone img{
+  display:block;width:100%;height:auto;max-height:54vh;object-fit:contain;
 }
 .camera-live{margin-top:12px;display:flex;flex-direction:column;gap:10px}
 .camera-live video{width:100%;border-radius:var(--r-md);background:#000;max-height:60vh;object-fit:cover}
