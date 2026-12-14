@@ -3,6 +3,13 @@
 import worker, { __modelCache, __droppedParams } from './worker.js';
 const modelCacheReset = () => { __modelCache?.clear?.(); __droppedParams?.clear?.(); };
 
+/** Minimal in-memory stand-in for a KV namespace. */
+const fakeKV = (store = new Map()) => ({
+  store,
+  get: async (k) => store.get(k) ?? null,
+  put: async (k, v) => { store.set(k, v); },
+});
+
 let ok = 0, bad = 0;
 const check = (name, cond, detail = '') => {
   if (cond) { ok++; console.log(`  ✓ ${name}`); }
@@ -210,6 +217,42 @@ modelCacheReset();
 nextReply = () => reply(400, { error: { message: '`system` is deprecated for this model.' } })();
 r = await call({ image: IMG });
 check('不在白名單的參數不卸除，直接回報', r.status === 400 && /system/.test(r.json.error || ''), `${r.status} ${JSON.stringify(r.json)}`);
+
+console.log('\n=== 每日上限 ===');
+modelCacheReset();
+nextReply = geminiSays(DISHES);
+let kv = fakeKV();
+r = await call({ image: IMG }, { env: { ...ENV, QUOTA: kv, DAILY_LIMIT: '3' } });
+check('上限內放行', r.status === 200, `${r.status}`);
+check('回報剩餘次數', r.json.remaining === 2, `remaining=${r.json.remaining}`);
+
+await call({ image: IMG }, { env: { ...ENV, QUOTA: kv, DAILY_LIMIT: '3' } });
+r = await call({ image: IMG }, { env: { ...ENV, QUOTA: kv, DAILY_LIMIT: '3' } });
+check('最後一次剩 0', r.status === 200 && r.json.remaining === 0, `${r.status} remaining=${r.json.remaining}`);
+
+let before = [...kv.store.values()][0];
+r = await call({ image: IMG }, { env: { ...ENV, QUOTA: kv, DAILY_LIMIT: '3' } });
+check('超過上限 -> 429', r.status === 429, `${r.status}`);
+check('超限訊息說明重置時間', /重置/.test(r.json.error || ''), r.json.error);
+check('超限時不再寫入計數', [...kv.store.values()][0] === before, `${before} -> ${[...kv.store.values()][0]}`);
+
+// 失敗的呼叫也要計數 —— 費用在請求送出的當下就發生了
+modelCacheReset();
+kv = fakeKV();
+nextReply = () => reply(500, { error: { message: 'provider exploded' } })();
+await call({ image: IMG }, { env: { ...ENV, QUOTA: kv, DAILY_LIMIT: '5' } });
+check('呼叫失敗仍計入額度', Number([...kv.store.values()][0]) === 1, `count=${[...kv.store.values()][0]}`);
+
+// 沒綁 KV 就不設限，而不是全部擋掉
+modelCacheReset();
+nextReply = geminiSays(DISHES);
+r = await call({ image: IMG }, { env: { ...ENV, DAILY_LIMIT: '1' } });
+check('沒有 KV 綁定時不設限', r.status === 200 && r.json.remaining === null, `${r.status} remaining=${r.json.remaining}`);
+
+// KV 壞掉時放行，不要因為儲存層抖動就讓整個 app 不能用
+modelCacheReset();
+r = await call({ image: IMG }, { env: { ...ENV, DAILY_LIMIT: '5', QUOTA: { get: async () => { throw new Error('kv down'); } } } });
+check('KV 讀取失敗時放行', r.status === 200, `${r.status}`);
 
 console.log(`\n通過 ${ok} 項，失敗 ${bad} 項`);
 process.exit(bad ? 1 : 0);
