@@ -131,6 +131,9 @@ const ROUTES = ['today', 'scan', 'log', 'stats', 'settings'];
  */
 function go(route, { push = true } = {}) {
   if (!ROUTES.includes(route)) route = 'today';
+  // Leaving the page must release the camera; otherwise the indicator light
+  // stays on and the stream keeps running in the background.
+  if (S.route === 'scan' && route !== 'scan' && S.scan.stream) stopCamera();
   S.route = route;
   if (push && location.hash.slice(1) !== route) location.hash = route;
   $$('.tab').forEach((t) => t.classList.toggle('is-active', t.dataset.route === route));
@@ -247,8 +250,6 @@ RENDERERS.scan = (b, root) => {
     const act = ev.target.closest('[data-act]')?.dataset.act;
     if (act === 'pick') fileInput.click();
     if (act === 'camera') startCamera(b);
-    if (act === 'camera-off') stopCamera(b);
-    if (act === 'shutter') await shutter(b);
     if (act === 'reanalyze') await runAnalysis(b);
     if (act === 'add-item') addItemSheet(b);
     if (act === 'save-meal') await saveMealSheet();
@@ -609,7 +610,18 @@ async function saveMealSheet() {
 
 /* ------------------------------- camera -------------------------------- */
 
+/**
+ * Open the camera over the whole screen.
+ *
+ * It used to be a block inside the photo card, which on a phone meant squinting
+ * at a letterboxed strip and reaching for a text button. The markup lives at the
+ * top level of index.html rather than in the card, because .card sets
+ * backdrop-filter and that makes it the containing block for fixed-position
+ * descendants -- a fixed overlay nested inside it is clipped to the card.
+ */
 async function startCamera(b) {
+  const root = $('#camera-root');
+  const v = $('#camera-video');
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } },
@@ -619,40 +631,59 @@ async function startCamera(b) {
     // Unhide BEFORE play(). iOS Safari rejects play() on a video that is not
     // being rendered, so doing this in the other order made every attempt land
     // in the catch below and report the camera as broken.
-    b.cameraLive.hidden = false;
-    b.video.srcObject = stream;
-    await b.video.play();
+    root.hidden = false;
+    document.body.classList.add('cam-open');
+    v.srcObject = stream;
+    await v.play();
     // Dimensions are not available until metadata arrives; the shutter needs them.
-    if (!b.video.videoWidth) {
+    if (!v.videoWidth) {
       await new Promise((res) => {
         const t = setTimeout(res, 3000);
-        b.video.addEventListener('loadedmetadata', () => { clearTimeout(t); res(); }, { once: true });
+        v.addEventListener('loadedmetadata', () => { clearTimeout(t); res(); }, { once: true });
       });
     }
-    b.cameraLive.scrollIntoView({ block: 'center', behavior: 'smooth' });
   } catch (e) {
     stopCamera(b);
     toast(`無法開啟相機：${e.message || e}。改用「從圖庫選擇」。`, 'err');
   }
 }
 
-function stopCamera(b) {
+function stopCamera() {
   S.scan.stream?.getTracks().forEach((t) => t.stop());
   S.scan.stream = null;
-  if (b.video) b.video.srcObject = null;
-  if (b.cameraLive) b.cameraLive.hidden = true;
+  const v = $('#camera-video');
+  if (v) v.srcObject = null;
+  $('#camera-root').hidden = true;
+  document.body.classList.remove('cam-open');
 }
 
 async function shutter(b) {
-  const v = b.video;
+  const v = $('#camera-video');
+  const btn = $('#camera-shutter');
   if (!v?.videoWidth) { toast('相機還沒準備好，再試一次', 'err'); return; }
   try {
+    btn.disabled = true;
     const blob = await drawToBlob(v.videoWidth, v.videoHeight, (ctx, w, h) => ctx.drawImage(v, 0, 0, w, h), 0.9);
-    stopCamera(b);
+    stopCamera();
     await handlePhoto(blob, b);
   } catch (e) {
     toast(`拍攝失敗：${e.message || e}`, 'err');
+  } finally {
+    btn.disabled = false;
   }
+}
+
+/**
+ * Wired once, at the document level, because the overlay sits outside #view and
+ * the scan page's delegated [data-act] handler never sees clicks inside it.
+ */
+function wireCamera() {
+  $('#camera-close').addEventListener('click', () => stopCamera());
+  $('#camera-shutter').addEventListener('click', () => shutter(bindsOf($('#view'))));
+  // Esc closes it on a desktop, where there is no obvious gesture to go back.
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !$('#camera-root').hidden) stopCamera();
+  });
 }
 
 /**
@@ -1267,6 +1298,8 @@ function paintUserButton() {
 }
 
 /* -------------------------------- boot ---------------------------------- */
+
+wireCamera();
 
 $('#tabbar').addEventListener('click', (ev) => {
   const t = ev.target.closest('[data-route]');
