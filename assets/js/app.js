@@ -841,7 +841,7 @@ function mountCustomFood(domId, onCreated) {
 }
 
 /**
- * Recognise through the Lambda proxy.
+ * Recognise through the Cloudflare proxy.
  *
  * This replaces the identification step only. Grams still come from the
  * container/fill geometry and calories from foods.json, so the calibrated part
@@ -1150,10 +1150,9 @@ RENDERERS.settings = (b, root) => {
         b.cloudHint.innerHTML = '<b style="color:var(--accent)">連線成功</b> —— 端點、CORS 與 token 都正確。';
         toast('雲端連線成功', 'ok');
       } catch (e) {
-        // Kept in step with what the proxy actually returns. This used to talk
-        // about Bedrock model access, which stopped being true the moment the
-        // backend moved to Cloudflare -- a diagnosis pointing at the wrong
-        // system costs more time than no diagnosis at all.
+        // Kept in step with what the proxy actually returns. A diagnosis that
+        // names the wrong system costs more time than no diagnosis at all, so
+        // this list is updated whenever the worker's error paths change.
         b.cloudHint.innerHTML = `<b style="color:var(--danger)">測試失敗：${esc(e.message)}</b>`
           + '<br>對照：<b>401</b> = 這裡填的 token 與後端的 APP_TOKEN 不符。'
           + '<b>500</b> = 後端沒設模型金鑰。'
