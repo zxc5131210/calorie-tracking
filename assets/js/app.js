@@ -199,6 +199,7 @@ RENDERERS.today = (b, root) => {
   b.todayCount.textContent = d.rows.length ? `${d.rows.length} 筆` : '';
   b.todayList.innerHTML = d.rows.length ? d.rows.map(entryHTML).join('') : emptyBox('今天還沒有紀錄，拍張照開始吧', '🍽');
   wireEntryList(b.todayList);
+  paintThumbs(b.todayList);
 
   b.chart14.innerHTML = barChart(seriesByDay(14).map((x) => ({ label: x.label, value: x.kcal })), t.kcal);
 
@@ -213,7 +214,7 @@ RENDERERS.today = (b, root) => {
 function entryHTML(e) {
   if (e.type === 'expense') {
     const cat = N.EXPENSE_CATS.find((c) => c.id === e.cat) || N.EXPENSE_CATS[5];
-    return `<div class="entry" data-id="${e.id}">
+    return `<div class="entry" data-id="${e.id}" data-open="${e.id}">
       <div class="entry-thumb">${cat.ico}</div>
       <div class="entry-main"><b>${esc(e.title || cat.zh)}</b><small>${fmtTime(e.ts)} · ${cat.zh}${e.note ? ` · ${esc(e.note)}` : ''}</small></div>
       <div class="entry-right"><b>${fmtMoney(e.amount || 0)}</b><small>支出</small></div>
@@ -221,22 +222,71 @@ function entryHTML(e) {
     </div>`;
   }
   const names = (e.items || []).map((i) => i.name).join('、');
-  return `<div class="entry" data-id="${e.id}">
-    <div class="entry-thumb">${e.source === 'ai' ? '📷' : '🍱'}</div>
+  return `<div class="entry" data-id="${e.id}" data-open="${e.id}">
+    <div class="entry-thumb" data-thumb="${e.id}">${e.source === 'ai' ? '📷' : '🍱'}</div>
     <div class="entry-main"><b>${esc(e.title || names || '一餐')}</b><small>${fmtTime(e.ts)} · ${esc(names) || '—'}${e.amount ? ` · ${fmtMoney(e.amount)}` : ''}</small></div>
     <div class="entry-right"><b>${Math.round(e.kcal || 0)}</b><small>kcal</small></div>
     <button class="icon-btn entry-del" data-del="${e.id}" aria-label="刪除">✕</button>
   </div>`;
 }
 
+/**
+ * Object URLs created for thumbnails, revoked on the next paint.
+ *
+ * Without this every filter keystroke leaks another set of blob URLs, and a meal
+ * photo is around 100 KB -- invisible until the tab is holding hundreds of
+ * megabytes.
+ */
+let thumbUrls = [];
+
+function releaseThumbs() {
+  thumbUrls.forEach((u) => URL.revokeObjectURL(u));
+  thumbUrls = [];
+}
+
+/**
+ * Swap the placeholder icon for the real photo, where there is one.
+ *
+ * Photos are per-device, so a record synced from another phone has none. The
+ * icon is the markup's default and the image is layered on top, which means the
+ * missing case renders correctly without needing an onerror fallback.
+ */
+async function paintThumbs(root) {
+  releaseThumbs();
+  const slots = $$('[data-thumb]', root);
+  if (!slots.length) return;
+  let have;
+  try { have = await db.photoIds(); } catch { return; }
+  for (const slot of slots) {
+    const id = slot.dataset.thumb;
+    if (!have.has(id)) continue;
+    try {
+      const blob = await db.getPhoto(id);
+      // isConnected: the list may have been repainted while this was awaiting.
+      if (!blob || !slot.isConnected) continue;
+      const url = URL.createObjectURL(blob);
+      thumbUrls.push(url);
+      slot.innerHTML = `<img src="${url}" alt="" loading="lazy">`;
+      slot.classList.add('has-img');
+    } catch { /* one unreadable photo must not stop the rest */ }
+  }
+}
+
 function wireEntryList(el) {
   el.addEventListener('click', async (ev) => {
-    const id = ev.target.closest('[data-del]')?.dataset.del;
-    if (!id) return;
-    await db.deleteEntry(id);
-    await refreshEntries();
-    toast('已刪除', 'ok');
-    go(S.route);
+    const del = ev.target.closest('[data-del]')?.dataset.del;
+    if (del) {
+      if (!confirm('刪除這筆紀錄？')) return;
+      await db.deleteEntry(del);
+      await refreshEntries();
+      toast('已刪除', 'ok');
+      go(S.route);
+      return;
+    }
+    // Anywhere else on the row opens it. Read after the delete button so ✕ does
+    // not also open the record it just deleted.
+    const open = ev.target.closest('[data-open]')?.dataset.open;
+    if (open) entrySheet(open);
   });
 }
 
@@ -881,6 +931,156 @@ function mountCustomFood(domId, onCreated) {
  * rather than to nothing.
  */
 
+/* --------------------------- entry detail sheet ------------------------- */
+
+/**
+ * Recompute one item's nutrition after its weight changed.
+ *
+ * Prefers the food table, because that is where the per-100 g numbers live. But
+ * a row can be gone -- a custom food the user deleted, or an id dropped from
+ * foods.json -- and in that case the stored values are scaled by the weight
+ * ratio instead. Falling back keeps an old record editable rather than making it
+ * read-only, or worse, silently zeroing its calories.
+ */
+function rescaleItem(item, grams) {
+  const food = N.getFood(item.foodId);
+  if (food) return { ...item, grams, ...N.macrosFor(food, grams) };
+  const k = item.grams > 0 ? grams / item.grams : 0;
+  const r = (v) => Math.round((v || 0) * k * 10) / 10;
+  return { ...item, grams, kcal: Math.round((item.kcal || 0) * k), p: r(item.p), c: r(item.c), f: r(item.f) };
+}
+
+const localInput = (ts) => {
+  const d = new Date(ts);
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 16);
+};
+
+/** Open one record for viewing and editing. */
+async function entrySheet(id) {
+  const entry = S.entries.find((e) => e.id === id);
+  if (!entry) { toast('找不到這筆紀錄', 'err'); return; }
+  // A clone, so abandoning the sheet cannot leave edited values in S.entries.
+  let draft = { ...entry, items: (entry.items || []).map((i) => ({ ...i })) };
+  const isMeal = draft.type === 'meal';
+
+  let photoUrl = null;
+  try {
+    const blob = await db.getPhoto(id);
+    if (blob) photoUrl = URL.createObjectURL(blob);
+  } catch { /* no photo is normal: they do not sync between devices */ }
+
+  const catOpts = N.EXPENSE_CATS.map((c) =>
+    `<option value="${c.id}" ${c.id === draft.cat ? 'selected' : ''}>${c.ico} ${c.zh}</option>`).join('');
+
+  openSheet(isMeal ? '編輯餐點' : '編輯支出', `
+    ${photoUrl ? `<img class="sheet-photo" src="${photoUrl}" alt="這餐的照片">` : ''}
+    <div class="form-grid">
+      <div class="field span2"><label>名稱</label>
+        <input class="input" id="es-title" value="${esc(draft.title || '')}" placeholder="${isMeal ? '一餐' : '支出'}"></div>
+      <div class="field span2"><label>時間</label>
+        <input class="input" type="datetime-local" id="es-ts" value="${localInput(draft.ts)}"></div>
+      <div class="field"><label>金額${isMeal ? '（選填）' : ''}</label>
+        <input class="input" type="number" inputmode="decimal" id="es-amount" value="${draft.amount ?? ''}" placeholder="0"></div>
+      <div class="field"><label>分類</label><select class="input" id="es-cat">${catOpts}</select></div>
+      <div class="field span2"><label>備註</label>
+        <input class="input" id="es-note" value="${esc(draft.note || '')}" placeholder="選填"></div>
+    </div>
+    ${isMeal ? '<div class="es-items" id="es-items"></div><div class="totals" id="es-totals"></div>' : ''}
+    <div class="row-btns" style="margin-top:16px">
+      <button class="btn btn-primary btn-lg" id="es-save" style="flex:1">儲存</button>
+      <button class="btn btn-ghost btn-lg" id="es-del">刪除</button>
+    </div>`, () => {
+    const paintItems = () => {
+      if (!isMeal) return;
+      const box = $('#es-items');
+      box.innerHTML = draft.items.length
+        ? draft.items.map((it, i) => `
+          <div class="es-item" data-i="${i}">
+            <div class="es-item-main">
+              <b>${esc(it.name)}</b>
+              <small>${Math.round(it.kcal || 0)} kcal${it.p != null ? ` · P${it.p} C${it.c} F${it.f}` : ''}</small>
+            </div>
+            <input class="input gram-input" type="number" inputmode="numeric" min="1" max="5000"
+                   data-g="${i}" value="${Math.round(it.grams || 0)}" aria-label="${esc(it.name)} 公克數">
+            <span class="muted" style="font-size:.78rem">g</span>
+            <button class="icon-btn" data-rm="${i}" aria-label="移除">✕</button>
+          </div>`).join('')
+        : '<p class="hint">這筆沒有品項，熱量會以 0 計算。</p>';
+
+      const sum = N.sumItems(draft.items);
+      draft.kcal = sum.kcal; draft.p = sum.p; draft.c = sum.c; draft.f = sum.f;
+      $('#es-totals').innerHTML = `<span class="t-kcal">${Math.round(sum.kcal)}<small style="font-size:.9rem"> kcal</small></span>`
+        + `<span class="t-macro">蛋白 ${sum.p}g · 碳水 ${sum.c}g · 脂肪 ${sum.f}g</span>`;
+
+      $$('[data-g]', box).forEach((inp) => {
+        inp.addEventListener('input', () => {
+          const i = Number(inp.dataset.g);
+          const g = Math.min(5000, Math.max(1, Number(inp.value) || 0));
+          draft.items[i] = rescaleItem(draft.items[i], g);
+          // Repaint totals only; rebuilding the rows here would steal focus from
+          // the field being typed into.
+          const sum2 = N.sumItems(draft.items);
+          draft.kcal = sum2.kcal; draft.p = sum2.p; draft.c = sum2.c; draft.f = sum2.f;
+          $('#es-totals').innerHTML = `<span class="t-kcal">${Math.round(sum2.kcal)}<small style="font-size:.9rem"> kcal</small></span>`
+            + `<span class="t-macro">蛋白 ${sum2.p}g · 碳水 ${sum2.c}g · 脂肪 ${sum2.f}g</span>`;
+          const row = inp.closest('.es-item').querySelector('small');
+          const it = draft.items[i];
+          row.textContent = `${Math.round(it.kcal || 0)} kcal${it.p != null ? ` · P${it.p} C${it.c} F${it.f}` : ''}`;
+        });
+      });
+      $$('[data-rm]', box).forEach((btn) => {
+        btn.addEventListener('click', () => {
+          draft.items.splice(Number(btn.dataset.rm), 1);
+          paintItems();
+        });
+      });
+    };
+    paintItems();
+
+    $('#es-save').addEventListener('click', async () => {
+      const ts = new Date($('#es-ts').value).getTime();
+      if (!Number.isFinite(ts)) { toast('時間格式不正確', 'err'); return; }
+      const next = {
+        ...draft,
+        ts,
+        title: $('#es-title').value.trim(),
+        amount: Number($('#es-amount').value) || 0,
+        cat: $('#es-cat').value,
+        note: $('#es-note').value.trim(),
+      };
+      try {
+        await db.putEntry(next);
+        await refreshEntries();
+        closeSheet();
+        toast('已儲存', 'ok');
+        go(S.route);
+      } catch (e) {
+        toast(`儲存失敗：${e.message}`, 'err');
+      }
+    });
+
+    $('#es-del').addEventListener('click', async () => {
+      if (!confirm('刪除這筆紀錄？照片也會一併刪除。')) return;
+      await db.deleteEntry(id);
+      await refreshEntries();
+      closeSheet();
+      toast('已刪除', 'ok');
+      go(S.route);
+    });
+  });
+
+  // The sheet's markup is replaced on the next open, so the image element goes
+  // with it; the URL behind it has to be released explicitly.
+  if (photoUrl) {
+    const root = $('#sheet-root');
+    const obs = new MutationObserver(() => {
+      if (root.hidden) { URL.revokeObjectURL(photoUrl); obs.disconnect(); }
+    });
+    obs.observe(root, { attributes: true, attributeFilter: ['hidden'] });
+  }
+}
+
 /* -------------------------- manual entry sheets ------------------------- */
 
 function manualMealSheet() {
@@ -995,6 +1195,7 @@ RENDERERS.log = (b) => {
           <span class="muted" style="font-family:var(--mono);font-size:.76rem">${Math.round(kcal)} kcal · ${fmtMoney(spend)}</span>
         </div>${list.map(entryHTML).join('')}`;
     }).join('');
+    paintThumbs(b.logList);
   };
   paint();
   wireEntryList(b.logList);
