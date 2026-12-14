@@ -19,6 +19,23 @@ bedrock:InvokeModel     explicitDeny（org SCP p-1r57q7rf）
 
 需要兩樣東西：一個 Cloudflare 帳號（免費方案就夠），以及一把模型 API key。
 
+### 0. 先確認 node 版本 ≥ 22
+
+```bash
+node -v
+```
+
+wrangler 從 4.88 起要求 **node ≥ 22**，而 `--device`（下一步要用，容器裡非它不可）在那之後才加入 —— **沒有任何版本同時支援 node 20 與 `--device`**，所以舊 node 無解，不是換個 wrangler 版本就能繞過。
+
+這台機器已經用 mise 裝了 node 24，但互動 shell 預設走 nvm 的 node 20。這一輪只要：
+
+```bash
+export PATH="$HOME/.local/share/mise/shims:$PATH"
+node -v        # 應顯示 v24.x
+```
+
+想永久生效就把 `eval "$(mise activate bash)"` 加進 `~/.bashrc`；或者走 nvm：`nvm install 22 && nvm use 22`。
+
 ### 1. 登入 — 一定要用 `@latest` 和 `--device`
 
 ```bash
@@ -31,7 +48,7 @@ npx wrangler@latest login --device
 兩個細節都是必要的，少一個就會失敗：
 
 - **`--device`** 走 OAuth 2.0 Device Authorization Grant（RFC 8628）。預設流程會起一個 `localhost:8976` 的回呼伺服器並呼叫 `xdg-open` —— 在無桌面的容器裡 `xdg-open` 不存在，而且就算你在筆電開那個網址，回呼也是打到**容器的** localhost，你的瀏覽器碰不到。
-- **`@latest`** 因為 `--device` 是較新版才有的。`npx wrangler` 可能從快取拿到舊版（實測拿到 4.86.0，那個版本只有 `--browser` / `--callback-host` / `--callback-port`，沒有 `--device`）。
+- **`@latest`** 因為 `--device` 是較新版才有的。`npx wrangler` 可能從快取拿到舊版（實測拿到 4.86.0，只有 `--browser` / `--callback-host` / `--callback-port`）。
 
 ### 2. 設 secret
 
