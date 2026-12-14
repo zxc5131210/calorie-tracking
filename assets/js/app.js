@@ -4,7 +4,7 @@
 
 import * as db from './db.js';
 import * as N from './nutrition.js';
-import { ENGINES, initEngine, analyzePhoto, onVision, visionState, clearModelCache, runSelftest, matchFood } from './vision.js';
+import { ENGINES, initEngine, analyzePhoto, scanDishes, onVision, visionState, clearModelCache, runSelftest, matchFood } from './vision.js';
 import { barChart, stackedBar, rankList, emptyBox, ringDash } from './charts.js';
 
 /* ------------------------------ utilities ------------------------------ */
@@ -292,6 +292,7 @@ RENDERERS.scan = (b, root) => {
     if (act === 'camera-off') stopCamera(b);
     if (act === 'shutter') await shutter(b);
     if (act === 'reanalyze') await runAnalysis(b);
+    if (act === 'scan-dishes') await runDishScan(b);
     if (act === 'add-item') addItemSheet(b);
     if (act === 'save-meal') await saveMealSheet();
   });
@@ -316,6 +317,54 @@ function showPreview(b) {
   b.preview.hidden = false;
   b.dropzone.classList.add('has-img');
   if (b.reanalyzeBtn) b.reanalyzeBtn.hidden = false;
+  if (b.scanBtn) b.scanBtn.hidden = false;
+}
+
+/**
+ * Scan the photo as tiles so a tray of several dishes becomes several items.
+ *
+ * Separate from the normal pass on purpose: it runs the image encoder once per
+ * tile, which is around 0.5 s each without WebGPU, against 0.5 s total for the
+ * single-pass version. The whole-image pass genuinely cannot do this -- on a
+ * real four-dish tray its best answer was 「其他／綜合餐點」, which is right and
+ * useless.
+ */
+async function runDishScan(b) {
+  if (!S.scan.blob) { toast('請先選一張照片', 'err'); return; }
+  if (!visionState().ready) { toast('模型尚未載入', 'err'); return; }
+  const bb = bindsOf($('#view'));
+  bb.resultCard.hidden = false;
+  bb.candidates.innerHTML = `<div class="empty"><span class="e-ico">◌</span>逐區掃描中…沒有 WebGPU 的裝置約需 5 秒</div>`;
+  bb.portion.innerHTML = ''; bb.totals.innerHTML = '';
+  try {
+    const { dishes, meta } = await scanDishes(S.scan.blob);
+    if (!dishes.length) {
+      bb.candidates.innerHTML = emptyBox('每個區域都被判定為非食物，試試拍近一點', '⚠');
+      return;
+    }
+    S.scan.items = dishes.map((d) => ({
+      food: d.food,
+      score: d.score,
+      region: d.region,
+      portion: {
+        container: N.reconcileContainer(d.food, d.container?.id) || N.defaultPortion(d.food).container,
+        fill: d.fill?.id || N.defaultPortion(d.food).fill,
+        servings: 1,
+      },
+      alternatives: d.alternatives,
+    }));
+    S.scan.meta = {
+      ms: meta.ms,
+      device: visionState().device,
+      engine: `siglip · ${meta.grid}×${meta.grid} 逐區掃描`,
+      scanNote: `${meta.regions} 個區域中，${meta.foodRegions} 個有食物、${meta.rejected} 個判定為非食物（牆面、桌面等），列出 ${dishes.length} 道。`
+        + '品項常有偏差（炒高麗菜可能被讀成泡菜），每一項下拉選單最上面就是該區域的前三名候選，可直接改。'
+        + '相鄰區域有時會把同一道菜報兩次 —— 這是刻意保守的取捨，寧可多列讓你按 ✕ 刪掉，也不要漏掉一整道菜。',
+    };
+    renderResults(bindsOf($('#view')));
+  } catch (e) {
+    bb.candidates.innerHTML = emptyBox(`掃描失敗：${e.message}`, '⚠');
+  }
 }
 
 function renderEngineGrid(el) {
@@ -629,7 +678,9 @@ function renderResults(b) {
   b.portion.innerHTML = S.scan.items.map((it, idx) => itemBlockHTML(it, idx)).join('');
   wireItemBlocks(b);
   paintTotals(b);
-  if (m.vlmNote) {
+  if (m.scanNote) {
+    b.candidates.innerHTML = `<p class="hint" style="margin:0">${esc(m.scanNote)}</p>`;
+  } else if (m.vlmNote) {
     b.candidates.innerHTML = `<p class="hint" style="margin:0">${esc(m.vlmNote)}${m.vlmError ? ` · 進階模型錯誤：${esc(m.vlmError)}` : ''}</p>`;
   } else if (m.vlmError) {
     b.candidates.innerHTML = `<p class="hint" style="margin:0">進階模型未參與：${esc(m.vlmError)}</p>`;

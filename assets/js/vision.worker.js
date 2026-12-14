@@ -181,7 +181,7 @@ function makeTracker(myGen) {
 
 /** Identity of a label set, so a scope change re-embeds and nothing else does. */
 function labelSetKey(labels) {
-  return ['food', 'container', 'fill']
+  return ['food', 'container', 'fill', 'decoy']
     .map((k) => `${k}:${(labels[k] || []).length}:${(labels[k] || [])[0] || ''}`)
     .join('|');
 }
@@ -221,7 +221,7 @@ const l2normalise = (row) => {
  */
 async function embedLabels(labels, key, dtype, tracker, stale, onDownloaded) {
   const CHUNK = 8;
-  const groups = ['food', 'container', 'fill'];
+  const groups = ['food', 'container', 'fill', 'decoy'];
   const total = groups.reduce((t, g) => t + (labels[g] || []).length, 0) || 1;
   let encoded = 0;
 
@@ -652,6 +652,83 @@ function extractText(out) {
   return String(out ?? '');
 }
 
+
+/* ----------------------------- tile scanning ---------------------------- */
+
+/**
+ * Score overlapping crops of one photo so a tray of several dishes comes back as
+ * several items instead of one guess.
+ *
+ * The whole-image pass cannot do this: on a real four-dish tray it answered
+ * "a mixed plate of food" -- correct, but unusable. Cropping gives each dish a
+ * region where it dominates the frame.
+ *
+ * Non-food regions are rejected by letting the decoy labels win rather than by
+ * an absolute score threshold, which does not generalise: a brick-wall crop
+ * still ranks SOME food first if food labels are all it is offered.
+ */
+async function scanTiles({ blob, grid = 3, overlap = 0.5, containerPrompts, fillPrompts }) {
+  if (!visionModel || !labelEmb) throw new Error('模型尚未載入');
+  const t0 = performance.now();
+
+  const bmp = await createImageBitmap(blob);
+  const W = bmp.width, H = bmp.height;
+  const stepX = W / (grid + (grid - 1) * overlap);
+  const stepY = H / (grid + (grid - 1) * overlap);
+  const tileW = stepX * (1 + overlap);
+  const tileH = stepY * (1 + overlap);
+
+  const boxes = [];
+  for (let gy = 0; gy < grid; gy++) {
+    for (let gx = 0; gx < grid; gx++) {
+      boxes.push({
+        x: Math.round(gx * stepX), y: Math.round(gy * stepY),
+        w: Math.round(Math.min(tileW, W - gx * stepX)),
+        h: Math.round(Math.min(tileH, H - gy * stepY)),
+        gx, gy,
+      });
+    }
+  }
+
+  const regions = [];
+  for (let i = 0; i < boxes.length; i++) {
+    const t = boxes[i];
+    step(Math.round(10 + (80 * i) / boxes.length), `掃描區域 ${i + 1}/${boxes.length}`);
+    const c = new OffscreenCanvas(t.w, t.h);
+    c.getContext('2d').drawImage(bmp, t.x, t.y, t.w, t.h, 0, 0, t.w, t.h);
+    const img = await T.RawImage.fromBlob(await c.convertToBlob({ type: 'image/jpeg', quality: 0.92 }));
+
+    const out = await visionModel(await processor(img));
+    const pooled = out.pooler_output || out.image_embeds || out.last_hidden_state;
+    const dim = pooled.dims[pooled.dims.length - 1];
+    const iv = l2normalise(Float32Array.from(pooled.data.subarray(0, dim)));
+
+    const foodScores = scoreAgainst(iv, labelEmb.food);
+    const decoyScores = labelEmb.decoy ? scoreAgainst(iv, labelEmb.decoy) : [-1];
+    const bestDecoy = Math.max(...decoyScores);
+    const ranked = topK(foodScores.map((score, k) => ({ i: k, score })), 3);
+
+    regions.push({
+      box: { x: t.x, y: t.y, w: t.w, h: t.h, gx: t.gx, gy: t.gy },
+      foods: ranked,
+      bestDecoy,
+      // The decoy has to actually WIN, not merely come close: a dish photographed
+      // on a wooden table legitimately scores some table similarity.
+      isFood: ranked.length > 0 && ranked[0].score > bestDecoy,
+      container: pickBest(scoreAgainst(iv, labelEmb.container), containerPrompts),
+      fill: pickBest(scoreAgainst(iv, labelEmb.fill), fillPrompts),
+    });
+  }
+  bmp.close?.();
+
+  post({
+    type: 'scan-result',
+    ms: Math.round(performance.now() - t0),
+    size: { w: W, h: H },
+    grid, regions,
+  });
+}
+
 /* ------------------------------- dispatch ------------------------------- */
 
 self.onmessage = async (ev) => {
@@ -659,6 +736,7 @@ self.onmessage = async (ev) => {
   try {
     if (type === 'init') await init(payload);
     else if (type === 'analyze') await analyze(payload);
+    else if (type === 'scan-tiles') await scanTiles(payload);
     else if (type === 'selftest') await selftest();
     else if (type === 'clear-cache') {
       const names = await caches.keys();
