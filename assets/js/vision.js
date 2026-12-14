@@ -116,6 +116,11 @@ export function initEngine(engineId) {
   });
 }
 
+/** Ask the worker to check every dependency the engine needs. */
+export function runSelftest() {
+  ensureWorker().postMessage({ type: 'selftest' });
+}
+
 export function clearModelCache() {
   const w = ensureWorker();
   w.postMessage({ type: 'clear-cache' });

@@ -4,7 +4,7 @@
 
 import * as db from './db.js';
 import * as N from './nutrition.js';
-import { ENGINES, initEngine, analyzePhoto, onVision, visionState, clearModelCache, matchFood } from './vision.js';
+import { ENGINES, initEngine, analyzePhoto, onVision, visionState, clearModelCache, runSelftest, matchFood } from './vision.js';
 import { barChart, stackedBar, rankList, emptyBox, ringDash } from './charts.js';
 
 /* ------------------------------ utilities ------------------------------ */
@@ -19,10 +19,15 @@ const fmtMoney = (n) => `${S.profile.currency}${Math.round(n).toLocaleString('zh
 const fmtTime = (ts) => new Date(ts).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
 
 function toast(msg, kind = '') {
+  const host = $('#toasts');
+  // Repeated identical errors used to stack until they covered the screen.
+  const dup = [...host.children].find((c) => c.textContent === msg);
+  if (dup) { dup.style.animation = 'none'; void dup.offsetWidth; dup.style.animation = ''; return; }
+  while (host.children.length >= 3) host.firstElementChild.remove();
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.textContent = msg;
-  $('#toasts').append(el);
+  host.append(el);
   setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 2600);
   setTimeout(() => el.remove(), 3000);
 }
@@ -43,6 +48,7 @@ const S = {
   engineId: 'none',
   engineCached: null,   // tier whose weights are known to be in Cache Storage
   engineCrash: null,    // {engineId, count} when a previous load never returned
+  engineError: null,    // last engine error, kept visible instead of only in a toast
   entries: [],
   statsRange: 30,
   logFilter: 'all',
@@ -372,14 +378,59 @@ function paintEngineCard(b) {
       + (vs.device === 'wasm' ? '這台裝置沒有 WebGPU，改用 CPU 推論，速度會慢不少。' : '')
       + (S.engineId !== vs.activeEngineId ? ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入已選的檔位</button>' : '');
   } else {
-    b.engineHint.innerHTML = `已選擇 <b>${esc(chosen.name)}</b>（${esc(chosen.size)}）。第一次使用需要下載模型權重，之後會留在瀏覽器快取、離線可用。`
-      + '<br>偵測到目前連線是計量／省流量模式，所以沒有自動開始下載。'
-      + ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">仍要現在下載</button>';
+    const conn = navigator.connection;
+    const metered = !!(conn && (conn.saveData || /^((slow-)?2g|3g)$/.test(conn.effectiveType || '')));
+    b.engineHint.innerHTML = `已選擇 <b>${esc(chosen.name)}</b>（${esc(chosen.size)}）。權重下載一次後會留在瀏覽器快取、離線可用。`
+      + (metered ? '<br>這個連線被回報為計量／省流量，所以沒有自動開始下載。' : '')
+      + (S.engineError ? `<br><b style="color:var(--danger)">上次失敗：${esc(S.engineError)}</b>` : '')
+      + ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入模型</button>'
+      + ' <button class="btn btn-sm btn-ghost" data-act="selftest" style="margin-left:6px">連線自我檢測</button>';
   }
   b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', loadEngine);
+  b.engineHint.querySelector('[data-act="selftest"]')?.addEventListener('click', () => {
+    if (b.selftestOut) b.selftestOut.innerHTML = '<p class="hint">檢測中…（最多約 20 秒）</p>';
+    else toast('檢測中…結果會顯示在設定頁');
+    runSelftest();
+  });
 }
 
 const fmtMB = (bytes) => `${(bytes / 1048576).toFixed(bytes > 104857600 ? 0 : 1)} MB`;
+
+/**
+ * Render the worker's dependency check.
+ *
+ * This exists because the engine failing is not observable from here: the
+ * library CDN, the weight host, WebGPU and Cache Storage are four independent
+ * things that all look like "no model will load", and only the device that
+ * fails can tell them apart. The output is meant to be screenshotted and sent.
+ */
+function renderSelftest(m, b) {
+  const box = b?.selftestOut;
+  if (!box) return;
+  const row = (s) => {
+    const mark = s.ok ? '✓' : (s.soft ? '—' : '✗');
+    const colour = s.ok ? 'var(--accent)' : (s.soft ? 'var(--text-faint)' : 'var(--danger)');
+    const tail = [
+      s.status ? `HTTP ${s.status}` : '',
+      s.ms != null ? `${s.ms} ms` : '',
+      s.error ? esc(s.error) : '',
+    ].filter(Boolean).join(' · ');
+    return `<div class="entry" style="align-items:flex-start">
+      <div class="entry-thumb" style="color:${colour};font-weight:900">${mark}</div>
+      <div class="entry-main">
+        <b>${esc(s.name)}</b>
+        <small>${esc(s.detail || '')}${tail ? ` · ${tail}` : ''}</small>
+      </div>
+    </div>`;
+  };
+  const hardFails = m.steps.filter((s) => !s.ok && !s.soft);
+  box.innerHTML = `<div class="entry-list" style="margin-top:12px">${m.steps.map(row).join('')}</div>`
+    + `<p class="hint">${hardFails.length
+      ? `<b style="color:var(--danger)">${hardFails.length} 項失敗：${hardFails.map((s) => esc(s.name + (s.detail ? ` (${s.detail})` : ''))).join('、')}</b>`
+        + '<br>把這張畫面截圖給我，我就能知道是哪一段斷掉。'
+      : '全部通過。若模型仍載入不了，問題在下載過程而非連線本身，請貼出載入時顯示的錯誤訊息。'}</p>`;
+  toast(hardFails.length ? `自我檢測：${hardFails.length} 項失敗` : '自我檢測：全部通過', hardFails.length ? 'err' : 'ok');
+}
 
 /** Paint the download bar from the last progress event seen. */
 function paintProgress(b) {
@@ -1294,6 +1345,10 @@ RENDERERS.settings = (b, root) => {
       await db.wipe(); await loadState(); toast('已清空', 'ok'); go('today');
     }
     if (act === 'clear-model-cache') { clearModelCache(); toast('已送出清除快取'); }
+    if (act === 'selftest') {
+      b.selftestOut.innerHTML = '<p class="hint">檢測中…（最多約 20 秒）</p>';
+      runSelftest();
+    }
   });
 };
 
@@ -1322,12 +1377,14 @@ onVision((m) => {
   }
   if (m.type === 'ready') {
     S.progress = null;
+    S.engineError = null;
     pill.dataset.state = 'ready';
     label.textContent = `就緒 · ${m.device === 'webgpu' ? 'WebGPU' : 'CPU'}`;
     paintProgress(b);
   }
   if (m.type === 'error') {
     S.progress = null;
+    S.engineError = m.message;
     pill.dataset.state = 'error';
     label.textContent = '模型錯誤';
     paintProgress(b);
@@ -1335,6 +1392,7 @@ onVision((m) => {
   }
   if (m.type === 'warn') toast(m.message, 'err');
   if (m.type === 'cache-cleared') toast('模型快取已清除', 'ok');
+  if (m.type === 'selftest') renderSelftest(m, b);
 
   // Keep the card in step with the engine. Skipped for 'progress' and 'infer'
   // so a chatty download does not rebuild the hint markup dozens of times a

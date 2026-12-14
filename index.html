@@ -240,8 +240,10 @@
       <p class="hint" data-bind="scopeHint"></p>
       <p class="hint">模型權重由 Hugging Face CDN 下載一次後存進瀏覽器快取，之後離線也能用。照片、推論與所有紀錄都只存在本機 IndexedDB。</p>
       <div class="row-btns">
+        <button class="btn btn-ghost" data-act="selftest">連線自我檢測</button>
         <button class="btn btn-ghost" data-act="clear-model-cache">清除模型快取</button>
       </div>
+      <div data-bind="selftestOut"></div>
     </div>
 
     <div class="card">
