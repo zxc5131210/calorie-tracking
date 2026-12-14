@@ -490,23 +490,30 @@ async function selftest() {
   } catch (e) { cacheErr = String(e?.message || e); }
   steps.push({ name: '模型快取 (Cache Storage)', detail: cacheOk ? '可寫入' : cacheErr || '不可用', ok: cacheOk });
 
-  // 5. What the base model load will actually ask for. Reported because this is
+  // 5. What the base engine will actually download. Reported because this is
   //    where the earlier mismatch hid: the UI said 200 MB while the WebGPU path
-  //    was fetching a 388 MB fp16 file.
+  //    was fetching a 388 MB fp16 file. These are the two sub-models the engine
+  //    loads now, NOT the combined pipeline model, which is a different number.
   if (lib) {
     const dtype = 'q8';
-    let bytes = 0;
+    const sizes = {};
     try {
       if (lib.ModelRegistry) {
-        const files = await lib.ModelRegistry.get_pipeline_files('zero-shot-image-classification', BASE_MODEL, { dtype });
-        const metas = await Promise.all(files.map((f) => lib.ModelRegistry.get_file_metadata(BASE_MODEL, f).catch(() => null)));
-        bytes = metas.reduce((t, m) => t + (m?.size || 0), 0);
+        for (const which of ['vision', 'text']) {
+          const meta = await lib.ModelRegistry
+            .get_file_metadata(BASE_MODEL, `onnx/${which}_model${DTYPE_SUFFIX[dtype] ?? ''}.onnx`)
+            .catch(() => null);
+          sizes[which] = meta?.size || 0;
+        }
       }
     } catch { /* informational only */ }
+    const mb = (n) => `${(n / 1048576).toFixed(0)} MB`;
     steps.push({
-      name: '基礎模型下載量',
-      detail: `dtype ${dtype}${bytes ? ` · ${(bytes / 1048576).toFixed(0)} MB` : '（無法取得，需要 ModelRegistry）'}`
-        + ` · 執行於 ${gpu.ok ? 'WebGPU' : '單執行緒 WASM'}`,
+      name: '基礎引擎下載量',
+      detail: sizes.vision
+        ? `影像 ${mb(sizes.vision)} + 文字 ${mb(sizes.text)}（文字編碼完即釋放）`
+          + ` · dtype ${dtype} · 執行於 ${gpu.ok ? 'WebGPU' : '單執行緒 WASM'}`
+        : `dtype ${dtype}（大小無法取得，需要 ModelRegistry） · 執行於 ${gpu.ok ? 'WebGPU' : '單執行緒 WASM'}`,
       ok: true, soft: true,
     });
   }
