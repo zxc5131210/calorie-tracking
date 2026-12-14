@@ -41,6 +41,7 @@ const S = {
   route: 'today',
   profile: { ...N.DEFAULT_PROFILE },
   engineId: 'none',
+  engineCached: null,   // tier whose weights are known to be in Cache Storage
   entries: [],
   statsRange: 30,
   logFilter: 'all',
@@ -52,6 +53,7 @@ const S = {
 async function loadState() {
   S.profile = { ...N.DEFAULT_PROFILE, ...(await db.getKV('profile', {})) };
   S.engineId = await db.getKV('engineId', 'none');
+  S.engineCached = await db.getKV('engineCached', null);
   N.setCustomFoods(await db.getKV('customFoods', []));
   const theme = await db.getKV('theme', 'dark');
   document.body.dataset.theme = theme;
@@ -100,9 +102,21 @@ function seriesByDay(days) {
 /* ------------------------------- routing ------------------------------- */
 
 const RENDERERS = {};
+const ROUTES = ['today', 'scan', 'log', 'stats', 'settings'];
 
-function go(route) {
+/**
+ * The route lives in location.hash.
+ *
+ * iOS evicts and reloads a tab under memory pressure, and returning from the
+ * system photo picker with a loaded model in memory is a reliable way to
+ * trigger it. Without this the reload dumped the user back on 今日 with
+ * everything gone, which reads as "the app broke". Now a reload lands on the
+ * same page, and handlePhoto's saved blob (see pendingScan) puts the photo back.
+ */
+function go(route, { push = true } = {}) {
+  if (!ROUTES.includes(route)) route = 'today';
   S.route = route;
+  if (push && location.hash.slice(1) !== route) location.hash = route;
   $$('.tab').forEach((t) => t.classList.toggle('is-active', t.dataset.route === route));
   const tpl = $(`#tpl-${route}`);
   const view = $('#view');
@@ -111,6 +125,11 @@ function go(route) {
   RENDERERS[route]?.(bindsOf(view), view);
   window.scrollTo({ top: 0, behavior: 'instant' });
 }
+
+window.addEventListener('hashchange', () => {
+  const r = location.hash.slice(1);
+  if (ROUTES.includes(r) && r !== S.route) go(r, { push: false });
+});
 
 /* ------------------------------ today page ----------------------------- */
 
@@ -208,6 +227,8 @@ RENDERERS.scan = (b, root) => {
   renderEngineGrid(b.engineGrid);
   paintEngineCard(b);
   paintProgress(b);
+  // Entering the photo page is the clearest signal that the engine is wanted.
+  autoLoadEngine();
 
   const fileInput = b.fileInput;
   const dz = b.dropzone;
@@ -308,7 +329,8 @@ function paintEngineCard(b) {
       + (S.engineId !== vs.activeEngineId ? ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入已選的檔位</button>' : '');
   } else {
     b.engineHint.innerHTML = `已選擇 <b>${esc(chosen.name)}</b>（${esc(chosen.size)}）。第一次使用需要下載模型權重，之後會留在瀏覽器快取、離線可用。`
-      + ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入模型</button>';
+      + '<br>偵測到目前連線是計量／省流量模式，所以沒有自動開始下載。'
+      + ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">仍要現在下載</button>';
   }
   b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', loadEngine);
 }
@@ -339,25 +361,75 @@ function loadEngine() {
   // rendered from a state where loading is still false.
   const p = initEngine(S.engineId);
   return p
-    .then(() => toast('模型已就緒', 'ok'))
+    .then(() => {
+      // Remember that this tier's weights are in Cache Storage, so the next
+      // visit can bring it up automatically at no data cost.
+      S.engineCached = S.engineId;
+      db.setKV('engineCached', S.engineId).catch(() => {});
+      toast('模型已就緒', 'ok');
+    })
     .catch((e) => toast(e.message, 'err'));
+}
+
+/**
+ * Bring the chosen tier up without the user having to press anything.
+ *
+ * Auto-starts when the weights are already cached (instant, no download) or on
+ * an unmetered connection. The one case that still asks first is a first-ever
+ * download on a connection the browser reports as metered or data-saving --
+ * pulling 1.8 GB over someone's cellular plan unprompted is not a default worth
+ * having.
+ */
+function autoLoadEngine() {
+  const vs = visionState();
+  if (vs.ready || vs.loading) return false;
+  const conn = navigator.connection;
+  const metered = !!(conn && (conn.saveData || /^((slow-)?2g|3g)$/.test(conn.effectiveType || '')));
+  if (S.engineCached !== S.engineId && metered) return false;
+  loadEngine();
+  return true;
 }
 
 /* --------------------------- photo -> analysis -------------------------- */
 
 async function handlePhoto(file, b) {
-  const blob = await downscale(file, 1024);
+  let blob;
+  try {
+    blob = await downscale(file, 896);
+  } catch (e) {
+    toast(`無法讀取這張照片：${e.message || e}`, 'err');
+    return;
+  }
   if (S.scan.url) URL.revokeObjectURL(S.scan.url);
   S.scan.blob = blob;
   S.scan.url = URL.createObjectURL(blob);
   S.scan.items = [];
   showPreview(b);
 
+  // Park the photo where a reload can find it. Returning from the iOS photo
+  // picker can cost the page its whole JS state; without this the user comes
+  // back to an empty dropzone and has to pick the photo again.
+  db.setKV('pendingScan', { blob, ts: Date.now() }).catch(() => {});
+
   if (!visionState().ready) {
     toast('正在載入模型，完成後自動開始辨識');
     try { await loadEngine(); } catch { return; }
   }
   await runAnalysis(b);
+}
+
+/** Put back a photo that was picked before the page was reloaded. */
+async function restorePendingScan() {
+  try {
+    const p = await db.getKV('pendingScan', null);
+    if (!p?.blob) return false;
+    // Anything older than a few hours is stale; a reload happens immediately.
+    if (Date.now() - (p.ts || 0) > 6 * 3600e3) { await db.setKV('pendingScan', null); return false; }
+    S.scan.blob = p.blob;
+    S.scan.url = URL.createObjectURL(p.blob);
+    S.scan.items = [];
+    return true;
+  } catch { return false; }
 }
 
 async function runAnalysis(b) {
@@ -608,6 +680,7 @@ async function saveMealSheet() {
         engine: S.scan.meta?.engine || null,
       };
       await db.putEntry(entry, $('#sv-photo', root).checked ? S.scan.blob : null);
+      await db.setKV('pendingScan', null).catch(() => {});
       await refreshEntries();
       closeSheet();
       S.scan.items = [];
@@ -621,40 +694,96 @@ async function saveMealSheet() {
 
 async function startCamera(b) {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } }, audio: false });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } },
+      audio: false,
+    });
     S.scan.stream = stream;
+    // Unhide BEFORE play(). iOS Safari rejects play() on a video that is not
+    // being rendered, so doing this in the other order made every attempt land
+    // in the catch below and report the camera as broken.
+    b.cameraLive.hidden = false;
     b.video.srcObject = stream;
     await b.video.play();
-    b.cameraLive.hidden = false;
+    // Dimensions are not available until metadata arrives; the shutter needs them.
+    if (!b.video.videoWidth) {
+      await new Promise((res) => {
+        const t = setTimeout(res, 3000);
+        b.video.addEventListener('loadedmetadata', () => { clearTimeout(t); res(); }, { once: true });
+      });
+    }
+    b.cameraLive.scrollIntoView({ block: 'center', behavior: 'smooth' });
   } catch (e) {
-    toast(`無法開啟相機：${e.message}。改用「選擇照片」。`, 'err');
+    stopCamera(b);
+    toast(`無法開啟相機：${e.message || e}。改用「從圖庫選擇」。`, 'err');
   }
 }
 
 function stopCamera(b) {
   S.scan.stream?.getTracks().forEach((t) => t.stop());
   S.scan.stream = null;
+  if (b.video) b.video.srcObject = null;
   if (b.cameraLive) b.cameraLive.hidden = true;
 }
 
 async function shutter(b) {
   const v = b.video;
-  const c = new OffscreenCanvas(v.videoWidth, v.videoHeight);
-  c.getContext('2d').drawImage(v, 0, 0);
-  const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
-  stopCamera(b);
-  await handlePhoto(blob, b);
+  if (!v?.videoWidth) { toast('相機還沒準備好，再試一次', 'err'); return; }
+  try {
+    const blob = await drawToBlob(v.videoWidth, v.videoHeight, (ctx, w, h) => ctx.drawImage(v, 0, 0, w, h), 0.9);
+    stopCamera(b);
+    await handlePhoto(blob, b);
+  } catch (e) {
+    toast(`拍攝失敗：${e.message || e}`, 'err');
+  }
 }
 
-/** Resize so inference and storage stay cheap; the models work at 224–384 px anyway. */
+/**
+ * Rasterise into a JPEG blob.
+ *
+ * OffscreenCanvas.convertToBlob only landed in Safari 16.4, and BOTH the camera
+ * shutter and the resize every picked photo goes through depend on it -- on an
+ * older iOS that meant choosing a photo failed outright, not just the camera.
+ * Falls back to a plain <canvas> + toBlob.
+ */
+async function drawToBlob(w, h, draw, quality = 0.88) {
+  if (typeof OffscreenCanvas !== 'undefined' && OffscreenCanvas.prototype.convertToBlob) {
+    const c = new OffscreenCanvas(w, h);
+    draw(c.getContext('2d'), w, h);
+    return c.convertToBlob({ type: 'image/jpeg', quality });
+  }
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  return new Promise((res, rej) => {
+    c.toBlob((bl) => (bl ? res(bl) : rej(new Error('畫布轉檔失敗'))), 'image/jpeg', quality);
+  });
+}
+
+/**
+ * Resize so inference and storage stay cheap; the models work at 224-384 px
+ * anyway, and a 12 MP phone photo held in memory alongside a loaded model is
+ * exactly the pressure that gets a tab evicted on iOS.
+ */
 async function downscale(file, maxEdge) {
-  const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, maxEdge / Math.max(bmp.width, bmp.height));
-  const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
-  const c = new OffscreenCanvas(w, h);
-  c.getContext('2d').drawImage(bmp, 0, 0, w, h);
-  bmp.close();
-  return c.convertToBlob({ type: 'image/jpeg', quality: 0.88 });
+  let w, h, draw;
+  if (typeof createImageBitmap === 'function') {
+    const bmp = await createImageBitmap(file);
+    const s = Math.min(1, maxEdge / Math.max(bmp.width, bmp.height));
+    w = Math.round(bmp.width * s); h = Math.round(bmp.height * s);
+    draw = (ctx) => { ctx.drawImage(bmp, 0, 0, w, h); bmp.close?.(); };
+  } else {
+    const url = URL.createObjectURL(file);
+    const img = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i); i.onerror = () => rej(new Error('無法讀取圖片'));
+      i.src = url;
+    });
+    const s = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight));
+    w = Math.round(img.naturalWidth * s); h = Math.round(img.naturalHeight * s);
+    draw = (ctx) => { ctx.drawImage(img, 0, 0, w, h); URL.revokeObjectURL(url); };
+  }
+  return drawToBlob(w, h, draw);
 }
 
 /* ------------------------- shared food picker -------------------------- */
@@ -1137,7 +1266,10 @@ document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeShe
   try {
     await N.loadFoods();
     await loadState();
-    go('today');
+    const restored = await restorePendingScan();
+    const fromHash = location.hash.slice(1);
+    go(restored ? 'scan' : (ROUTES.includes(fromHash) ? fromHash : 'today'));
+    if (restored) toast('已還原剛才選的照片', 'ok');
     // expose for console debugging / future app shell
     window.__kcal = { S, db, N, matchFood };
   } catch (e) {
