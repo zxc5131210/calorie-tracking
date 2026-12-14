@@ -332,7 +332,7 @@ function showPreview(b) {
 async function handlePhoto(file, b) {
   let blob;
   try {
-    blob = await downscale(file, 896);
+    blob = await fitPhoto(file);
   } catch (e) {
     toast(`無法讀取這張照片：${e.message || e}`, 'err');
     return;
@@ -763,7 +763,7 @@ async function drawToBlob(w, h, draw, quality = 0.88) {
  * anyway, and a 12 MP phone photo held in memory alongside a loaded model is
  * exactly the pressure that gets a tab evicted on iOS.
  */
-async function downscale(file, maxEdge) {
+async function downscale(file, maxEdge, quality) {
   let w, h, draw;
   if (typeof createImageBitmap === 'function') {
     const bmp = await createImageBitmap(file);
@@ -781,7 +781,43 @@ async function downscale(file, maxEdge) {
     w = Math.round(img.naturalWidth * s); h = Math.round(img.naturalHeight * s);
     draw = (ctx) => { ctx.drawImage(img, 0, 0, w, h); URL.revokeObjectURL(url); };
   }
-  return drawToBlob(w, h, draw);
+  return drawToBlob(w, h, draw, quality);
+}
+
+/**
+ * Shrink a photo until it fits the upload budget.
+ *
+ * Photos now go to Firestore, where a document caps at 1 MiB, so an 8 MP phone
+ * JPEG cannot be stored as-is. Rather than reject it, quality and then
+ * dimensions come down a step at a time until it fits.
+ *
+ * The ladder drops quality before resolution on purpose: for a photo of food the
+ * thing that matters is being able to see the plate rim -- that is the scale
+ * reference the whole gram estimate rests on -- and JPEG artefacts cost less of
+ * that than throwing away pixels. Resolution only starts falling once quality is
+ * already at 0.6, below which the compression itself starts eating edges.
+ *
+ * The last rung is a floor, not a guarantee. If even that is over budget the
+ * blob is returned anyway and putEntry refuses it with a readable message,
+ * which is better than looping forever on some pathological input.
+ */
+const PHOTO_LADDER = [
+  [1280, 0.82], [1280, 0.70], [1152, 0.66], [1024, 0.62],
+  [896, 0.60], [768, 0.55], [640, 0.50], [512, 0.45],
+];
+
+async function fitPhoto(file, budget = db.PHOTO_MAX_BYTES) {
+  let out = null;
+  for (const [edge, q] of PHOTO_LADDER) {
+    out = await downscale(file, edge, q);
+    if (out.size <= budget) {
+      if (edge !== PHOTO_LADDER[0][0] || q !== PHOTO_LADDER[0][1]) {
+        console.info(`[kcal] 照片壓到 ${edge}px q${q}：${Math.round(file.size / 1024)} KB → ${Math.round(out.size / 1024)} KB`);
+      }
+      return out;
+    }
+  }
+  return out;
 }
 
 /* ------------------------- shared food picker -------------------------- */
@@ -1050,10 +1086,12 @@ async function entrySheet(id) {
         note: $('#es-note').value.trim(),
       };
       try {
+        db.clearPhotoSyncError();
         await db.putEntry(next);
         await refreshEntries();
         closeSheet();
         toast('已儲存', 'ok');
+        if (db.photoSyncError()) toast('照片只存在這台裝置：雲端規則尚未允許照片', 'err');
         go(S.route);
       } catch (e) {
         toast(`儲存失敗：${e.message}`, 'err');
@@ -1529,7 +1567,7 @@ async function startApp() {
     go(restored ? 'scan' : (ROUTES.includes(fromHash) ? fromHash : 'today'));
     if (restored) toast('已還原剛才選的照片', 'ok');
     // expose for console debugging / future app shell
-    window.__kcal = { S, db, N, matchFood };
+    window.__kcal = { S, db, N, matchFood, fitPhoto };
 }
 
 (async function boot() {

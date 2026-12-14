@@ -65,6 +65,19 @@ service cloud.firestore {
               || (request.resource.data.items is list && request.resource.data.items.size() <= 40));
       }
 
+      match /photos/{photoId} {
+        // Meal photos, base64 in a document. The size cap is the real point:
+        // without it this collection is an open file host with a 1 MiB unit.
+        // 1,000,000 characters of base64 is about 750 KB of image and still
+        // inside Firestore's per-document limit once field names are counted.
+        allow read: if true;
+        allow delete: if true;
+        allow create, update: if request.resource.data.keys().hasOnly(['b64', 'mime', 'bytes', 'updatedAt'])
+          && request.resource.data.b64 is string
+          && request.resource.data.b64.size() <= 1000000
+          && request.resource.data.mime in ['image/jpeg', 'image/png', 'image/webp'];
+      }
+
       match /kv/{key} {
         // Profile and settings. Only ever a single wrapped value.
         allow read: if true;
