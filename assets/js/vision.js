@@ -1,0 +1,181 @@
+/**
+ * vision.js — main-thread façade over vision.worker.js.
+ */
+
+import { foodPrompts, containerPrompts, fillPrompts, foods, reconcileContainer, defaultPortion } from './nutrition.js';
+
+/** Selectable engine tiers. Each one is layered on top of the always-on SigLIP base. */
+export const ENGINES = [
+  {
+    id: 'none',
+    name: '基礎',
+    badge: 'base',
+    vlmId: null,
+    size: '約 200 MB',
+    desc: '只用 SigLIP 零樣本比對。辨識食物種類與容器，速度最快，任何有 WebGL/WASM 的裝置都能跑。',
+  },
+  {
+    id: 'fast',
+    name: '均衡',
+    badge: 'rec',
+    vlmId: 'onnx-community/FastVLM-0.5B-ONNX',
+    size: '約 0.6 GB',
+    desc: '加上 Apple FastVLM 0.5B。能讀出照片裡的菜名與擺盤細節，修正基礎引擎抓錯的品項。建議從這一檔開始。',
+  },
+  {
+    id: 'best',
+    name: '最佳',
+    badge: 'gpu',
+    vlmId: 'onnx-community/Qwen3-VL-2B-Instruct-ONNX',
+    size: '約 1.8 GB',
+    desc: 'Qwen3-VL 2B，目前瀏覽器內可跑的最強視覺模型之一，對混合餐點與中式菜色辨識最準。需要 WebGPU 與約 3 GB 顯存。',
+  },
+];
+
+const state = {
+  worker: null,
+  ready: false,
+  loading: false,
+  device: null,
+  vlm: null,
+  engineId: 'none',
+  listeners: new Set(),
+};
+
+export const onVision = (fn) => { state.listeners.add(fn); return () => state.listeners.delete(fn); };
+const emit = (ev) => state.listeners.forEach((f) => f(ev));
+
+export const visionState = () => ({ ...state, listeners: undefined });
+
+function ensureWorker() {
+  if (state.worker) return state.worker;
+  state.worker = new Worker(new URL('./vision.worker.js', import.meta.url), { type: 'module' });
+  state.worker.onmessage = (ev) => {
+    const m = ev.data;
+    if (m.type === 'ready') {
+      state.ready = true; state.loading = false;
+      state.device = m.device; state.vlm = m.vlm;
+    } else if (m.type === 'error') {
+      state.loading = false;
+    }
+    emit(m);
+  };
+  state.worker.onerror = (e) => {
+    state.loading = false;
+    emit({ type: 'error', message: `Worker 載入失敗：${e.message || 'unknown'}` });
+  };
+  return state.worker;
+}
+
+/** Download + initialise the selected tier. Resolves when the engine is usable. */
+export function initEngine(engineId) {
+  const eng = ENGINES.find((e) => e.id === engineId) || ENGINES[0];
+  state.engineId = eng.id;
+  state.loading = true;
+  state.ready = false;
+  emit({ type: 'loading', engine: eng });
+  const w = ensureWorker();
+  return new Promise((resolve, reject) => {
+    const off = onVision((m) => {
+      if (m.type === 'ready') { off(); resolve(m); }
+      else if (m.type === 'error') { off(); reject(new Error(m.message)); }
+    });
+    w.postMessage({ type: 'init', vlmId: eng.vlmId || 'none' });
+  });
+}
+
+export function clearModelCache() {
+  const w = ensureWorker();
+  w.postMessage({ type: 'clear-cache' });
+}
+
+/**
+ * Run the full pipeline on one photo and return UI-ready items.
+ * @param {Blob} blob
+ * @returns {Promise<{items:Array, meta:object}>}
+ */
+export function analyzePhoto(blob) {
+  if (!state.ready) return Promise.reject(new Error('模型尚未載入'));
+  const w = ensureWorker();
+  const fp = foodPrompts();
+  const cp = containerPrompts();
+  const flp = fillPrompts();
+
+  return new Promise((resolve, reject) => {
+    const off = onVision((m) => {
+      if (m.type === 'result') { off(); resolve(shape(m, fp)); }
+      else if (m.type === 'error') { off(); reject(new Error(m.message)); }
+    });
+    w.postMessage({ type: 'analyze', blob, foodPrompts: fp, containerPrompts: cp, fillPrompts: flp });
+  });
+}
+
+/** Turn raw worker scores into candidate foods + a starting portion guess. */
+function shape(m, fp) {
+  const table = foods();
+  let candidates = m.foods.map((x) => ({ food: table[x.i], score: x.score })).filter((c) => c.food);
+
+  // VLM override: if its dish name matches a table row better than SigLIP's top
+  // pick, promote that row to the front.
+  let vlmNote = null;
+  if (m.vlm?.food) {
+    const hit = matchFood(m.vlm.food, table);
+    if (hit) {
+      vlmNote = `進階模型讀到「${m.vlm.food}」`;
+      candidates = [{ food: hit, score: Math.max(0.9, candidates[0]?.score || 0), fromVlm: true }]
+        .concat(candidates.filter((c) => c.food.id !== hit.id));
+    } else {
+      vlmNote = `進階模型讀到「${m.vlm.food}」，但資料庫沒有對應品項`;
+    }
+  }
+
+  const pick = candidates[0]?.food;
+  const base = defaultPortion(pick);
+  const container = reconcileContainer(pick, m.vlm?.container ? mapContainer(m.vlm.container) : m.container?.id) || base.container;
+  const servings = m.vlm?.count && m.vlm.count > 0 && m.vlm.count < 20 ? m.vlm.count : 1;
+
+  return {
+    candidates,
+    portion: { container, fill: m.fill?.id || base.fill, servings: pick?.shape === 'unit' ? servings : 1 },
+    meta: {
+      ms: m.ms, device: m.device, engine: m.engine,
+      containerScore: m.container?.score, fillScore: m.fill?.score,
+      vlmNote, vlmRaw: m.vlm?.raw, vlmError: m.vlmError,
+      promptCount: fp.length,
+    },
+  };
+}
+
+const CONTAINER_WORDS = {
+  'rice bowl': 'rice_bowl', 'soup bowl': 'soup_bowl', 'noodle bowl': 'noodle_bowl',
+  'small plate': 'small_plate', 'side plate': 'small_plate', 'dinner plate': 'plate',
+  plate: 'plate', 'large platter': 'large_plate', platter: 'large_plate',
+  'lunch box': 'lunchbox', bento: 'lunchbox', tray: 'tray',
+  mug: 'mug', cup: 'cup_large', glass: 'glass', can: 'can_bottle', bottle: 'can_bottle',
+  pieces: 'pieces', bowl: 'rice_bowl',
+};
+
+function mapContainer(text) {
+  const t = String(text).toLowerCase();
+  for (const [k, v] of Object.entries(CONTAINER_WORDS)) if (t.includes(k)) return v;
+  return null;
+}
+
+/** Fuzzy match a free-text dish name onto a table row. */
+export function matchFood(text, table = foods()) {
+  const t = String(text).toLowerCase().replace(/[^a-z\u4e00-\u9fff ]/g, ' ').trim();
+  if (!t) return null;
+  let best = null, bestScore = 0;
+  for (const f of table) {
+    const hay = `${f.en} ${f.zh}`.toLowerCase();
+    let s = 0;
+    if (hay.includes(t) || t.includes(f.en.toLowerCase())) s = 1;
+    else {
+      const words = t.split(/\s+/).filter((w) => w.length > 2);
+      const hit = words.filter((w) => hay.includes(w)).length;
+      s = words.length ? hit / words.length : 0;
+    }
+    if (s > bestScore) { bestScore = s; best = f; }
+  }
+  return bestScore >= 0.5 ? best : null;
+}

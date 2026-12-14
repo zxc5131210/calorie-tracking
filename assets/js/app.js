@@ -1,0 +1,872 @@
+/**
+ * app.js — UI, routing and state.
+ */
+
+import * as db from './db.js';
+import * as N from './nutrition.js';
+import { ENGINES, initEngine, analyzePhoto, onVision, visionState, clearModelCache, matchFood } from './vision.js';
+import { barChart, stackedBar, rankList, emptyBox, ringDash } from './charts.js';
+
+/* ------------------------------ utilities ------------------------------ */
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const bindsOf = (root) => Object.fromEntries($$('[data-bind]', root).map((el) => [el.dataset.bind, el]));
+const startOfDay = (d = new Date()) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x.getTime(); };
+const dayKey = (ts) => new Date(ts).toLocaleDateString('sv-SE'); // YYYY-MM-DD
+const fmtMoney = (n) => `${S.profile.currency}${Math.round(n).toLocaleString('zh-TW')}`;
+const fmtTime = (ts) => new Date(ts).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
+
+function toast(msg, kind = '') {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $('#toasts').append(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 2600);
+  setTimeout(() => el.remove(), 3000);
+}
+
+function openSheet(title, html, onMount) {
+  $('#sheet-title').textContent = title;
+  $('#sheet-body').innerHTML = html;
+  $('#sheet-root').hidden = false;
+  onMount?.($('#sheet-body'));
+}
+const closeSheet = () => { $('#sheet-root').hidden = true; $('#sheet-body').innerHTML = ''; };
+
+/* -------------------------------- state -------------------------------- */
+
+const S = {
+  route: 'today',
+  profile: { ...N.DEFAULT_PROFILE },
+  engineId: 'none',
+  entries: [],
+  statsRange: 30,
+  logFilter: 'all',
+  logQuery: '',
+  scan: { blob: null, url: null, items: [], meta: null, busy: false, stream: null },
+};
+
+async function loadState() {
+  S.profile = { ...N.DEFAULT_PROFILE, ...(await db.getKV('profile', {})) };
+  S.engineId = await db.getKV('engineId', 'none');
+  const theme = await db.getKV('theme', 'dark');
+  document.body.dataset.theme = theme;
+  await refreshEntries();
+}
+
+async function refreshEntries() {
+  S.entries = await db.listEntries();
+}
+
+const targets = () => N.macroTargets(S.profile);
+
+function dayTotals(ts = Date.now()) {
+  const k = dayKey(ts);
+  const rows = S.entries.filter((e) => dayKey(e.ts) === k);
+  const meals = rows.filter((e) => e.type === 'meal');
+  return {
+    rows,
+    kcal: meals.reduce((s, e) => s + (e.kcal || 0), 0),
+    p: +meals.reduce((s, e) => s + (e.p || 0), 0).toFixed(1),
+    c: +meals.reduce((s, e) => s + (e.c || 0), 0).toFixed(1),
+    f: +meals.reduce((s, e) => s + (e.f || 0), 0).toFixed(1),
+    spend: rows.reduce((s, e) => s + (e.amount || 0), 0),
+  };
+}
+
+function seriesByDay(days) {
+  const out = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(); d.setDate(d.getDate() - i);
+    const k = dayKey(d.getTime());
+    const rows = S.entries.filter((e) => dayKey(e.ts) === k);
+    out.push({
+      key: k,
+      label: `${d.getMonth() + 1}/${d.getDate()}`,
+      kcal: rows.filter((e) => e.type === 'meal').reduce((s, e) => s + (e.kcal || 0), 0),
+      spend: rows.reduce((s, e) => s + (e.amount || 0), 0),
+      p: rows.reduce((s, e) => s + (e.p || 0), 0),
+      c: rows.reduce((s, e) => s + (e.c || 0), 0),
+      f: rows.reduce((s, e) => s + (e.f || 0), 0),
+    });
+  }
+  return out;
+}
+
+/* ------------------------------- routing ------------------------------- */
+
+const RENDERERS = {};
+
+function go(route) {
+  S.route = route;
+  $$('.tab').forEach((t) => t.classList.toggle('is-active', t.dataset.route === route));
+  const tpl = $(`#tpl-${route}`);
+  const view = $('#view');
+  view.innerHTML = '';
+  view.append(tpl.content.cloneNode(true));
+  RENDERERS[route]?.(bindsOf(view), view);
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+/* ------------------------------ today page ----------------------------- */
+
+RENDERERS.today = (b, root) => {
+  const t = targets();
+  const d = dayTotals();
+  const ratio = t.kcal ? d.kcal / t.kcal : 0;
+
+  b.dateLabel.textContent = new Date().toLocaleDateString('zh-TW', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+
+  b.kcalNow.textContent = Math.round(d.kcal).toLocaleString();
+  b.kcalTargetLabel.textContent = `/ ${t.kcal.toLocaleString()} kcal`;
+  const remain = t.kcal - d.kcal;
+  b.kcalRemain.textContent = remain >= 0 ? `還可以吃 ${Math.round(remain)} kcal` : `超出 ${Math.round(-remain)} kcal`;
+  b.kcalRemain.classList.toggle('over', remain < 0);
+
+  b.kcalRing.setAttribute('stroke-dasharray', ringDash(ratio));
+  b.kcalRing.classList.toggle('over', ratio > 1);
+  b.kcalRing.classList.toggle('near', ratio > 0.9 && ratio <= 1);
+
+  b.macroBars.innerHTML = [
+    ['p', '蛋白質', d.p, t.p],
+    ['c', '碳水', d.c, t.c],
+    ['f', '脂肪', d.f, t.f],
+  ].map(([k, label, got, goal]) => `
+    <div class="macro" data-k="${k}">
+      <div class="m-top"><b>${label}</b><span>${Math.round(got)}/${goal}g</span></div>
+      <div class="bar"><i style="width:${Math.min(100, (got / goal) * 100).toFixed(0)}%"></i></div>
+    </div>`).join('');
+
+  // money
+  const dailyBudget = S.profile.budgetMonthly / 30;
+  b.spendToday.textContent = fmtMoney(d.spend);
+  b.spendBudget.textContent = `日均預算 ${fmtMoney(dailyBudget)}`;
+  b.spendBar.style.width = `${Math.min(100, (d.spend / Math.max(1, dailyBudget)) * 100).toFixed(0)}%`;
+  b.spendBar.style.background = d.spend > dailyBudget ? 'var(--danger)' : 'var(--accent)';
+
+  const mStart = new Date(); mStart.setDate(1); mStart.setHours(0, 0, 0, 0);
+  const monthRows = S.entries.filter((e) => e.ts >= mStart.getTime());
+  const monthSpend = monthRows.reduce((s, e) => s + (e.amount || 0), 0);
+  b.spendMonth.textContent = fmtMoney(monthSpend);
+  b.spendMonthSub.textContent = `預算 ${fmtMoney(S.profile.budgetMonthly)} · 已用 ${((monthSpend / Math.max(1, S.profile.budgetMonthly)) * 100).toFixed(0)}%`;
+
+  const s7 = seriesByDay(7).filter((x) => x.kcal > 0);
+  b.kcalAvg7.textContent = s7.length ? `${Math.round(s7.reduce((a, x) => a + x.kcal, 0) / s7.length)} kcal` : '—';
+  b.kcalAvg7Sub.textContent = s7.length ? `${s7.length} 天有紀錄 · 目標 ${t.kcal}` : '開始記錄後顯示';
+
+  b.todayCount.textContent = d.rows.length ? `${d.rows.length} 筆` : '';
+  b.todayList.innerHTML = d.rows.length ? d.rows.map(entryHTML).join('') : emptyBox('今天還沒有紀錄，拍張照開始吧', '🍽');
+  wireEntryList(b.todayList);
+
+  b.chart14.innerHTML = barChart(seriesByDay(14).map((x) => ({ label: x.label, value: x.kcal })), t.kcal);
+
+  root.addEventListener('click', (ev) => {
+    const act = ev.target.closest('[data-act]')?.dataset.act;
+    if (act === 'go-scan') go('scan');
+    if (act === 'quick-meal') manualMealSheet();
+    if (act === 'quick-expense') expenseSheet();
+  });
+};
+
+function entryHTML(e) {
+  if (e.type === 'expense') {
+    const cat = N.EXPENSE_CATS.find((c) => c.id === e.cat) || N.EXPENSE_CATS[5];
+    return `<div class="entry" data-id="${e.id}">
+      <div class="entry-thumb">${cat.ico}</div>
+      <div class="entry-main"><b>${esc(e.title || cat.zh)}</b><small>${fmtTime(e.ts)} · ${cat.zh}${e.note ? ` · ${esc(e.note)}` : ''}</small></div>
+      <div class="entry-right"><b>${fmtMoney(e.amount || 0)}</b><small>支出</small></div>
+      <button class="icon-btn entry-del" data-del="${e.id}" aria-label="刪除">✕</button>
+    </div>`;
+  }
+  const names = (e.items || []).map((i) => i.name).join('、');
+  return `<div class="entry" data-id="${e.id}">
+    <div class="entry-thumb">${e.source === 'ai' ? '📷' : '🍱'}</div>
+    <div class="entry-main"><b>${esc(e.title || names || '一餐')}</b><small>${fmtTime(e.ts)} · ${esc(names) || '—'}${e.amount ? ` · ${fmtMoney(e.amount)}` : ''}</small></div>
+    <div class="entry-right"><b>${Math.round(e.kcal || 0)}</b><small>kcal</small></div>
+    <button class="icon-btn entry-del" data-del="${e.id}" aria-label="刪除">✕</button>
+  </div>`;
+}
+
+function wireEntryList(el) {
+  el.addEventListener('click', async (ev) => {
+    const id = ev.target.closest('[data-del]')?.dataset.del;
+    if (!id) return;
+    await db.deleteEntry(id);
+    await refreshEntries();
+    toast('已刪除', 'ok');
+    go(S.route);
+  });
+}
+
+/* ------------------------------- scan page ----------------------------- */
+
+RENDERERS.scan = (b, root) => {
+  renderEngineGrid(b.engineGrid);
+  paintEngineCard(b);
+
+  const fileInput = b.fileInput;
+  const dz = b.dropzone;
+
+  root.addEventListener('click', async (ev) => {
+    const act = ev.target.closest('[data-act]')?.dataset.act;
+    if (act === 'pick') fileInput.click();
+    if (act === 'camera') startCamera(b);
+    if (act === 'camera-off') stopCamera(b);
+    if (act === 'shutter') await shutter(b);
+    if (act === 'add-item') addItemSheet(b);
+    if (act === 'save-meal') await saveMealSheet();
+  });
+
+  fileInput.addEventListener('change', () => { if (fileInput.files[0]) handlePhoto(fileInput.files[0], b); });
+
+  dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('is-over'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('is-over'));
+  dz.addEventListener('drop', (e) => {
+    e.preventDefault(); dz.classList.remove('is-over');
+    const f = e.dataTransfer.files[0];
+    if (f?.type.startsWith('image/')) handlePhoto(f, b);
+  });
+
+  if (S.scan.url) { b.preview.src = S.scan.url; b.preview.hidden = false; dz.classList.add('has-img'); }
+  if (S.scan.items.length) renderResults(b);
+};
+
+function renderEngineGrid(el) {
+  if (!el) return;
+  el.innerHTML = ENGINES.map((e) => `
+    <button class="engine-opt ${e.id === S.engineId ? 'is-active' : ''}" data-engine="${e.id}">
+      <span class="eo-radio"></span>
+      <span class="eo-body">
+        <span class="eo-title">${esc(e.name)} <span class="badge ${e.badge}">${e.badge === 'rec' ? '建議' : e.badge === 'gpu' ? 'WebGPU' : '必備'}</span></span>
+        <span class="eo-desc">${esc(e.desc)}</span>
+        <span class="eo-meta">${esc(e.size)}${e.vlmId ? ` · ${esc(e.vlmId.split('/').pop())}` : ''}</span>
+      </span>
+    </button>`).join('');
+  el.onclick = async (ev) => {
+    const id = ev.target.closest('[data-engine]')?.dataset.engine;
+    if (!id || id === S.engineId) return;
+    S.engineId = id;
+    await db.setKV('engineId', id);
+    $$('.engine-opt', el).forEach((o) => o.classList.toggle('is-active', o.dataset.engine === id));
+    loadEngine();
+  };
+}
+
+function paintEngineCard(b) {
+  const vs = visionState();
+  if (!b.engineChip) return;
+  const eng = ENGINES.find((e) => e.id === S.engineId);
+  if (vs.ready) {
+    b.engineChip.textContent = `已就緒 · ${vs.device === 'webgpu' ? 'WebGPU' : 'WASM (CPU)'}`;
+    b.engineChip.className = 'chip ok';
+  } else if (vs.loading) {
+    b.engineChip.textContent = '下載／載入中…'; b.engineChip.className = 'chip warn';
+  } else {
+    b.engineChip.textContent = '尚未載入'; b.engineChip.className = 'chip';
+  }
+  b.engineHint.innerHTML = vs.ready
+    ? `目前引擎：<b>${esc(eng.name)}</b>${vs.vlm ? `（含 ${esc(vs.vlm.split('/').pop())}）` : ''}。${vs.device === 'wasm' ? '這台裝置沒有 WebGPU，改用 CPU 推論，速度會慢不少。' : ''}`
+    : '第一次使用需要下載模型權重（之後會留在瀏覽器快取，離線可用）。按下方按鈕或直接選照片即可開始載入。';
+  if (!vs.ready && !vs.loading) {
+    b.engineHint.innerHTML += ` <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入模型</button>`;
+    b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', loadEngine);
+  }
+}
+
+let engineProgressEl = null;
+
+function loadEngine() {
+  const b = bindsOf($('#view'));
+  engineProgressEl = b.engineProgress || null;
+  paintEngineCard(b);
+  return initEngine(S.engineId)
+    .then(() => { if (S.route === 'scan' || S.route === 'settings') paintEngineCard(bindsOf($('#view'))); toast('模型已就緒', 'ok'); })
+    .catch((e) => toast(e.message, 'err'));
+}
+
+/* --------------------------- photo -> analysis -------------------------- */
+
+async function handlePhoto(file, b) {
+  const blob = await downscale(file, 1024);
+  if (S.scan.url) URL.revokeObjectURL(S.scan.url);
+  S.scan.blob = blob;
+  S.scan.url = URL.createObjectURL(blob);
+  S.scan.items = [];
+  b.preview.src = S.scan.url;
+  b.preview.hidden = false;
+  b.dropzone.classList.add('has-img');
+
+  if (!visionState().ready) {
+    toast('正在載入模型，完成後自動開始辨識');
+    try { await loadEngine(); } catch { return; }
+  }
+  await runAnalysis(b);
+}
+
+async function runAnalysis(b) {
+  const bb = bindsOf($('#view'));
+  bb.resultCard.hidden = false;
+  bb.candidates.innerHTML = `<div class="empty"><span class="e-ico">◌</span>辨識中…</div>`;
+  bb.portion.innerHTML = ''; bb.totals.innerHTML = '';
+  try {
+    const out = await analyzePhoto(S.scan.blob);
+    S.scan.meta = out.meta;
+    const top = out.candidates[0];
+    if (!top) { bb.candidates.innerHTML = emptyBox('沒有辨識到食物，試試手動新增'); return; }
+    S.scan.items = [{
+      food: top.food,
+      score: top.score,
+      portion: { ...out.portion },
+      alternatives: out.candidates.slice(0, 6),
+    }];
+    renderResults(bindsOf($('#view')));
+  } catch (e) {
+    bb.candidates.innerHTML = emptyBox(`辨識失敗：${e.message}`, '⚠');
+  }
+  void b;
+}
+
+function renderResults(b) {
+  const m = S.scan.meta || {};
+  b.resultCard.hidden = false;
+  b.inferMeta.textContent = m.ms ? `${m.ms} ms · ${m.device === 'webgpu' ? 'WebGPU' : 'CPU'} · ${m.engine || ''}` : '';
+  b.candidates.innerHTML = '';
+  b.portion.innerHTML = S.scan.items.map((it, idx) => itemBlockHTML(it, idx)).join('');
+  wireItemBlocks(b);
+  paintTotals(b);
+  if (m.vlmNote) {
+    b.candidates.innerHTML = `<p class="hint" style="margin:0">${esc(m.vlmNote)}${m.vlmError ? ` · 進階模型錯誤：${esc(m.vlmError)}` : ''}</p>`;
+  } else if (m.vlmError) {
+    b.candidates.innerHTML = `<p class="hint" style="margin:0">進階模型未參與：${esc(m.vlmError)}</p>`;
+  }
+}
+
+function itemBlockHTML(it, idx) {
+  const { grams, basis } = N.estimateGrams(it.food, it.portion);
+  const mac = N.macrosFor(it.food, grams);
+  const containers = Object.entries(N.CONTAINERS);
+  return `<div class="item-block" data-idx="${idx}">
+    <div class="item-head">
+      <b>${esc(it.food.zh)}</b>
+      <span style="display:flex;gap:8px;align-items:center">
+        <span class="conf">信心 ${(it.score * 100).toFixed(0)}%</span>
+        ${S.scan.items.length > 1 ? `<button class="icon-btn" data-remove="${idx}" aria-label="移除">✕</button>` : ''}
+      </span>
+    </div>
+    <div class="field">
+      <label>品項（辨識錯了就改這裡）</label>
+      <select class="input" data-food="${idx}">
+        ${(it.alternatives || []).map((a) => `<option value="${a.food.id}" ${a.food.id === it.food.id ? 'selected' : ''}>${esc(a.food.zh)} — ${(a.score * 100).toFixed(0)}%</option>`).join('')}
+        <option disabled>──────</option>
+        ${N.foods().map((f) => `<option value="${f.id}" ${f.id === it.food.id ? 'selected' : ''}>${esc(f.zh)}</option>`).join('')}
+      </select>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label>盛裝容器</label>
+        <select class="input" data-container="${idx}">
+          ${containers.map(([id, c]) => `<option value="${id}" ${id === it.portion.container ? 'selected' : ''}>${esc(c.zh)}${c.ml ? ` ${c.ml}ml` : ''}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field">
+        <label>盛裝比例</label>
+        <select class="input" data-fill="${idx}">
+          ${N.FILLS.map((f) => `<option value="${f.id}" ${f.id === it.portion.fill ? 'selected' : ''}>${esc(f.zh)}</option>`).join('')}
+        </select>
+      </div>
+    </div>
+    <div class="slider-row">
+      <label>份數</label>
+      <input type="range" min="0.25" max="5" step="0.25" value="${it.portion.servings}" data-serv="${idx}">
+      <span class="gram-out" data-servout="${idx}">${it.portion.servings} 份</span>
+    </div>
+    <div class="slider-row">
+      <label>重量</label>
+      <input type="range" min="10" max="1200" step="5" value="${grams}" data-grams="${idx}">
+      <span class="gram-out" data-gramout="${idx}">${grams} g</span>
+    </div>
+    <p class="hint" style="margin:0" data-basis="${idx}">估算依據：${esc(basis)} → <b>${mac.kcal} kcal</b></p>
+  </div>`;
+}
+
+function wireItemBlocks(b) {
+  const rerenderItem = (idx) => {
+    const blocks = $$('.item-block', b.portion);
+    const el = blocks[idx];
+    if (!el) return;
+    const it = S.scan.items[idx];
+    const tmp = document.createElement('div');
+    tmp.innerHTML = itemBlockHTML(it, idx);
+    el.replaceWith(tmp.firstElementChild);
+    wireItemBlocks(b);
+    paintTotals(b);
+  };
+
+  b.portion.onchange = (ev) => {
+    const t = ev.target;
+    const idx = Number(t.dataset.food ?? t.dataset.container ?? t.dataset.fill ?? -1);
+    if (idx < 0) return;
+    const it = S.scan.items[idx];
+    if (t.dataset.food) {
+      it.food = N.getFood(t.value);
+      it.portion = { ...N.defaultPortion(it.food), servings: it.portion.servings };
+      it.manualGrams = null;
+    }
+    if (t.dataset.container) { it.portion.container = t.value; it.manualGrams = null; }
+    if (t.dataset.fill) { it.portion.fill = t.value; it.manualGrams = null; }
+    rerenderItem(idx);
+  };
+
+  b.portion.oninput = (ev) => {
+    const t = ev.target;
+    if (t.dataset.serv !== undefined) {
+      const idx = Number(t.dataset.serv);
+      S.scan.items[idx].portion.servings = Number(t.value);
+      S.scan.items[idx].manualGrams = null;
+      $(`[data-servout="${idx}"]`, b.portion).textContent = `${t.value} 份`;
+      syncGrams(idx, b);
+    }
+    if (t.dataset.grams !== undefined) {
+      const idx = Number(t.dataset.grams);
+      S.scan.items[idx].manualGrams = Number(t.value);
+      $(`[data-gramout="${idx}"]`, b.portion).textContent = `${t.value} g`;
+      paintBasis(idx, b);
+      paintTotals(b);
+    }
+  };
+
+  b.portion.onclick = (ev) => {
+    const r = ev.target.closest('[data-remove]');
+    if (!r) return;
+    S.scan.items.splice(Number(r.dataset.remove), 1);
+    renderResults(b);
+  };
+}
+
+const gramsOf = (it) => it.manualGrams ?? N.estimateGrams(it.food, it.portion).grams;
+
+function syncGrams(idx, b) {
+  const it = S.scan.items[idx];
+  const g = N.estimateGrams(it.food, it.portion).grams;
+  const slider = $(`[data-grams="${idx}"]`, b.portion);
+  if (slider) slider.value = g;
+  $(`[data-gramout="${idx}"]`, b.portion).textContent = `${g} g`;
+  paintBasis(idx, b);
+  paintTotals(b);
+}
+
+function paintBasis(idx, b) {
+  const it = S.scan.items[idx];
+  const g = gramsOf(it);
+  const mac = N.macrosFor(it.food, g);
+  const basis = it.manualGrams ? '手動調整重量' : N.estimateGrams(it.food, it.portion).basis;
+  const el = $(`[data-basis="${idx}"]`, b.portion);
+  if (el) el.innerHTML = `估算依據：${esc(basis)} → <b>${mac.kcal} kcal</b>`;
+}
+
+function currentItems() {
+  return S.scan.items.map((it) => {
+    const grams = gramsOf(it);
+    const mac = N.macrosFor(it.food, grams);
+    return { foodId: it.food.id, name: it.food.zh, grams, ...mac, portion: { ...it.portion } };
+  });
+}
+
+function paintTotals(b) {
+  const items = currentItems();
+  const sum = N.sumItems(items);
+  const t = targets();
+  b.totals.innerHTML = `
+    <span class="t-kcal">${sum.kcal} <small style="font-size:.9rem;font-weight:600">kcal</small></span>
+    <span class="t-macro">蛋白 ${sum.p}g · 碳水 ${sum.c}g · 脂肪 ${sum.f}g</span>
+    <span class="t-macro" style="margin-left:auto">佔今日目標 ${t.kcal ? ((sum.kcal / t.kcal) * 100).toFixed(0) : 0}%</span>`;
+}
+
+function addItemSheet(b) {
+  const opts = N.foods().map((f) => `<option value="${f.id}">${esc(f.zh)} · ${f.kcal} kcal/100g</option>`).join('');
+  openSheet('再加一項', `
+    <div class="field"><label>搜尋品項</label><input class="input" id="ai-q" placeholder="輸入關鍵字，例如 雞胸"></div>
+    <div class="field"><label>選擇</label><select class="input" id="ai-food" size="8">${opts}</select></div>
+    <button class="btn btn-primary" id="ai-ok">加入</button>`, (root) => {
+    const sel = $('#ai-food', root);
+    $('#ai-q', root).addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      [...sel.options].forEach((o) => { o.hidden = q ? !o.textContent.toLowerCase().includes(q) : false; });
+      const first = [...sel.options].find((o) => !o.hidden);
+      if (first) first.selected = true;
+    });
+    $('#ai-ok', root).addEventListener('click', () => {
+      const food = N.getFood(sel.value);
+      if (!food) return;
+      S.scan.items.push({ food, score: 1, portion: N.defaultPortion(food), alternatives: [{ food, score: 1 }] });
+      closeSheet();
+      renderResults(b);
+    });
+  });
+}
+
+async function saveMealSheet() {
+  if (!S.scan.items.length) return toast('沒有可儲存的項目', 'err');
+  const items = currentItems();
+  const sum = N.sumItems(items);
+  const now = new Date();
+  const hm = now.toTimeString().slice(0, 5);
+  openSheet('儲存這一餐', `
+    <p class="hint" style="margin:0">${sum.kcal} kcal · 蛋白 ${sum.p}g · 碳水 ${sum.c}g · 脂肪 ${sum.f}g</p>
+    <div class="form-grid">
+      <div class="field span2"><label>名稱</label><input class="input" id="sv-title" value="${esc(items.map((i) => i.name).join('、'))}"></div>
+      <div class="field"><label>時間</label><input class="input" type="time" id="sv-time" value="${hm}"></div>
+      <div class="field"><label>花費（選填）</label><input class="input" type="number" inputmode="decimal" id="sv-amount" placeholder="0"></div>
+      <div class="field"><label>支出分類</label><select class="input" id="sv-cat">${N.EXPENSE_CATS.map((c) => `<option value="${c.id}">${c.ico} ${c.zh}</option>`).join('')}</select></div>
+      <div class="field"><label>備註</label><input class="input" id="sv-note" placeholder="地點／心得"></div>
+      <label class="field span2" style="flex-direction:row;align-items:center;gap:8px">
+        <input type="checkbox" id="sv-photo" checked> <span style="font-size:.85rem">一併保存照片（存在本機）</span>
+      </label>
+    </div>
+    <button class="btn btn-primary btn-lg" id="sv-ok">儲存</button>`, (root) => {
+    $('#sv-ok', root).addEventListener('click', async () => {
+      const [h, mi] = $('#sv-time', root).value.split(':').map(Number);
+      const ts = new Date(); ts.setHours(h || 0, mi || 0, 0, 0);
+      const entry = {
+        id: db.uid(), type: 'meal', ts: ts.getTime(),
+        title: $('#sv-title', root).value.trim() || items.map((i) => i.name).join('、'),
+        items, ...sum,
+        amount: Number($('#sv-amount', root).value) || 0,
+        cat: $('#sv-cat', root).value,
+        note: $('#sv-note', root).value.trim(),
+        source: 'ai',
+        engine: S.scan.meta?.engine || null,
+      };
+      await db.putEntry(entry, $('#sv-photo', root).checked ? S.scan.blob : null);
+      await refreshEntries();
+      closeSheet();
+      S.scan.items = [];
+      toast('已儲存這一餐', 'ok');
+      go('today');
+    });
+  });
+}
+
+/* ------------------------------- camera -------------------------------- */
+
+async function startCamera(b) {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } }, audio: false });
+    S.scan.stream = stream;
+    b.video.srcObject = stream;
+    await b.video.play();
+    b.cameraLive.hidden = false;
+  } catch (e) {
+    toast(`無法開啟相機：${e.message}。改用「選擇照片」。`, 'err');
+  }
+}
+
+function stopCamera(b) {
+  S.scan.stream?.getTracks().forEach((t) => t.stop());
+  S.scan.stream = null;
+  if (b.cameraLive) b.cameraLive.hidden = true;
+}
+
+async function shutter(b) {
+  const v = b.video;
+  const c = new OffscreenCanvas(v.videoWidth, v.videoHeight);
+  c.getContext('2d').drawImage(v, 0, 0);
+  const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+  stopCamera(b);
+  await handlePhoto(blob, b);
+}
+
+/** Resize so inference and storage stay cheap; the models work at 224–384 px anyway. */
+async function downscale(file, maxEdge) {
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, maxEdge / Math.max(bmp.width, bmp.height));
+  const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+  const c = new OffscreenCanvas(w, h);
+  c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  bmp.close();
+  return c.convertToBlob({ type: 'image/jpeg', quality: 0.88 });
+}
+
+/* -------------------------- manual entry sheets ------------------------- */
+
+function manualMealSheet() {
+  openSheet('手動加餐', `
+    <div class="field"><label>搜尋品項</label><input class="input" id="mm-q" placeholder="例如 滷肉飯"></div>
+    <div class="field"><label>品項</label><select class="input" id="mm-food" size="7">${N.foods().map((f) => `<option value="${f.id}">${esc(f.zh)} · ${f.kcal} kcal/100g</option>`).join('')}</select></div>
+    <div class="slider-row"><label>重量</label><input type="range" id="mm-g" min="10" max="1200" step="5" value="200"><span class="gram-out" id="mm-gout">200 g</span></div>
+    <div class="form-grid">
+      <div class="field"><label>時間</label><input class="input" type="time" id="mm-time" value="${new Date().toTimeString().slice(0, 5)}"></div>
+      <div class="field"><label>花費（選填）</label><input class="input" type="number" id="mm-amount" placeholder="0"></div>
+    </div>
+    <p class="hint" id="mm-out" style="margin:0"></p>
+    <button class="btn btn-primary btn-lg" id="mm-ok">加入</button>`, (root) => {
+    const sel = $('#mm-food', root), g = $('#mm-g', root), out = $('#mm-out', root);
+    const paint = () => {
+      const food = N.getFood(sel.value);
+      if (!food) return;
+      const mac = N.macrosFor(food, Number(g.value));
+      $('#mm-gout', root).textContent = `${g.value} g`;
+      out.innerHTML = `<b>${mac.kcal} kcal</b> · 蛋白 ${mac.p}g · 碳水 ${mac.c}g · 脂肪 ${mac.f}g`;
+    };
+    $('#mm-q', root).addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      [...sel.options].forEach((o) => { o.hidden = q ? !o.textContent.toLowerCase().includes(q) : false; });
+      const first = [...sel.options].find((o) => !o.hidden);
+      if (first) { first.selected = true; paint(); }
+    });
+    sel.addEventListener('change', () => { g.value = N.getFood(sel.value)?.serve || 200; paint(); });
+    g.addEventListener('input', paint);
+    sel.selectedIndex = 0; g.value = N.getFood(sel.value)?.serve || 200; paint();
+    $('#mm-ok', root).addEventListener('click', async () => {
+      const food = N.getFood(sel.value);
+      const grams = Number(g.value);
+      const mac = N.macrosFor(food, grams);
+      const [h, mi] = $('#mm-time', root).value.split(':').map(Number);
+      const ts = new Date(); ts.setHours(h || 0, mi || 0, 0, 0);
+      await db.putEntry({
+        id: db.uid(), type: 'meal', ts: ts.getTime(), title: food.zh,
+        items: [{ foodId: food.id, name: food.zh, grams, ...mac }], ...mac,
+        amount: Number($('#mm-amount', root).value) || 0, cat: 'meal', note: '', source: 'manual',
+      });
+      await refreshEntries(); closeSheet(); toast('已加入', 'ok'); go(S.route);
+    });
+  });
+}
+
+function expenseSheet() {
+  openSheet('只記帳', `
+    <div class="form-grid">
+      <div class="field"><label>金額</label><input class="input" type="number" inputmode="decimal" id="ex-amount" placeholder="0" autofocus></div>
+      <div class="field"><label>分類</label><select class="input" id="ex-cat">${N.EXPENSE_CATS.map((c) => `<option value="${c.id}">${c.ico} ${c.zh}</option>`).join('')}</select></div>
+      <div class="field span2"><label>名稱</label><input class="input" id="ex-title" placeholder="例如 便利商店"></div>
+      <div class="field"><label>時間</label><input class="input" type="time" id="ex-time" value="${new Date().toTimeString().slice(0, 5)}"></div>
+      <div class="field"><label>備註</label><input class="input" id="ex-note"></div>
+    </div>
+    <button class="btn btn-primary btn-lg" id="ex-ok">儲存</button>`, (root) => {
+    $('#ex-ok', root).addEventListener('click', async () => {
+      const amount = Number($('#ex-amount', root).value);
+      if (!amount) return toast('請輸入金額', 'err');
+      const [h, mi] = $('#ex-time', root).value.split(':').map(Number);
+      const ts = new Date(); ts.setHours(h || 0, mi || 0, 0, 0);
+      await db.putEntry({
+        id: db.uid(), type: 'expense', ts: ts.getTime(),
+        title: $('#ex-title', root).value.trim(), amount,
+        cat: $('#ex-cat', root).value, note: $('#ex-note', root).value.trim(),
+      });
+      await refreshEntries(); closeSheet(); toast('已記帳', 'ok'); go(S.route);
+    });
+  });
+}
+
+/* -------------------------------- log page ------------------------------ */
+
+RENDERERS.log = (b) => {
+  const paint = () => {
+    let rows = S.entries;
+    if (S.logFilter !== 'all') rows = rows.filter((e) => e.type === S.logFilter);
+    if (S.logQuery) {
+      const q = S.logQuery.toLowerCase();
+      rows = rows.filter((e) => `${e.title || ''} ${e.note || ''} ${(e.items || []).map((i) => i.name).join(' ')}`.toLowerCase().includes(q));
+    }
+    if (!rows.length) { b.logList.innerHTML = emptyBox('沒有符合的紀錄'); return; }
+    const groups = {};
+    rows.forEach((e) => { (groups[dayKey(e.ts)] ||= []).push(e); });
+    b.logList.innerHTML = Object.entries(groups).map(([k, list]) => {
+      const kcal = list.filter((e) => e.type === 'meal').reduce((s, e) => s + (e.kcal || 0), 0);
+      const spend = list.reduce((s, e) => s + (e.amount || 0), 0);
+      return `<div style="display:flex;justify-content:space-between;align-items:baseline;padding:14px 4px 6px">
+          <b style="font-size:.86rem">${k}</b>
+          <span class="muted" style="font-family:var(--mono);font-size:.76rem">${Math.round(kcal)} kcal · ${fmtMoney(spend)}</span>
+        </div>${list.map(entryHTML).join('')}`;
+    }).join('');
+  };
+  paint();
+  wireEntryList(b.logList);
+  b.logFilter.addEventListener('click', (ev) => {
+    const f = ev.target.closest('[data-filter]');
+    if (!f) return;
+    S.logFilter = f.dataset.filter;
+    $$('button', b.logFilter).forEach((x) => x.classList.toggle('is-active', x === f));
+    paint();
+  });
+  b.logSearch.value = S.logQuery;
+  b.logSearch.addEventListener('input', (e) => { S.logQuery = e.target.value.trim(); paint(); });
+};
+
+/* ------------------------------ stats page ------------------------------ */
+
+RENDERERS.stats = (b) => {
+  const paint = () => {
+    const days = S.statsRange;
+    const s = seriesByDay(days);
+    const t = targets();
+    b.chartKcal.innerHTML = barChart(s.map((x) => ({ label: x.label, value: x.kcal })), t.kcal);
+
+    const p = s.reduce((a, x) => a + x.p, 0), c = s.reduce((a, x) => a + x.c, 0), f = s.reduce((a, x) => a + x.f, 0);
+    b.chartMacro.innerHTML = stackedBar([
+      { label: '蛋白質', value: p * 4, color: 'var(--accent-2)', suffix: `${Math.round(p)}g` },
+      { label: '碳水', value: c * 4, color: 'var(--warn)', suffix: `${Math.round(c)}g` },
+      { label: '脂肪', value: f * 9, color: 'var(--accent-3)', suffix: `${Math.round(f)}g` },
+    ]) + `<p class="hint">依熱量貢獻計算。建議區間：蛋白 25–35%、碳水 35–50%、脂肪 20–35%。</p>`;
+
+    const from = startOfDay(Date.now() - (days - 1) * 86400000);
+    const rows = S.entries.filter((e) => e.ts >= from);
+    const byCat = {};
+    rows.forEach((e) => { if (e.amount) byCat[e.cat || 'other'] = (byCat[e.cat || 'other'] || 0) + e.amount; });
+    const COLORS = ['var(--accent)', 'var(--accent-2)', 'var(--accent-3)', 'var(--warn)', 'var(--danger)', 'var(--text-faint)'];
+    b.chartSpend.innerHTML = stackedBar(N.EXPENSE_CATS.map((cc, i) => ({
+      label: cc.zh, value: byCat[cc.id] || 0, color: COLORS[i % COLORS.length], suffix: fmtMoney(byCat[cc.id] || 0),
+    }))) + `<p class="hint">${days} 天共 ${fmtMoney(Object.values(byCat).reduce((a, x) => a + x, 0))}，日均 ${fmtMoney(Object.values(byCat).reduce((a, x) => a + x, 0) / days)}。</p>`;
+
+    const byFood = {};
+    rows.filter((e) => e.type === 'meal').forEach((e) => (e.items || []).forEach((i) => {
+      byFood[i.name] = (byFood[i.name] || 0) + (i.kcal || 0);
+    }));
+    const top = Object.entries(byFood).sort((a, x) => x[1] - a[1]).slice(0, 8)
+      .map(([label, value]) => ({ label, value, display: `${Math.round(value)} kcal` }));
+    b.topFoods.innerHTML = rankList(top);
+  };
+  paint();
+  b.rangeSeg.addEventListener('click', (ev) => {
+    const el = ev.target.closest('[data-range]');
+    if (!el) return;
+    S.statsRange = Number(el.dataset.range);
+    $$('button', b.rangeSeg).forEach((x) => x.classList.toggle('is-active', x === el));
+    paint();
+  });
+};
+
+/* ----------------------------- settings page ---------------------------- */
+
+RENDERERS.settings = (b, root) => {
+  const p = S.profile;
+  b.profileForm.innerHTML = `
+    <div class="field"><label>生理性別（用於 BMR 公式）</label>
+      <select class="input" data-p="sex"><option value="m" ${p.sex === 'm' ? 'selected' : ''}>男性</option><option value="f" ${p.sex === 'f' ? 'selected' : ''}>女性</option></select></div>
+    <div class="field"><label>年齡</label><input class="input" type="number" data-p="age" value="${p.age}"></div>
+    <div class="field"><label>身高 (cm)</label><input class="input" type="number" data-p="height" value="${p.height}"></div>
+    <div class="field"><label>體重 (kg)</label><input class="input" type="number" step="0.1" data-p="weight" value="${p.weight}"></div>
+    <div class="field span2"><label>活動量</label><select class="input" data-p="activity">${N.ACTIVITY.map((a) => `<option value="${a.id}" ${a.id === p.activity ? 'selected' : ''}>${a.zh} ×${a.k}</option>`).join('')}</select></div>
+    <div class="field span2"><label>目標</label><select class="input" data-p="goal">${N.GOALS.map((g) => `<option value="${g.id}" ${g.id === p.goal ? 'selected' : ''}>${g.zh}</option>`).join('')}</select></div>
+    <div class="field span2"><label>自訂每日熱量上限（留空則用上面自動推算）</label><input class="input" type="number" data-p="manualTarget" value="${p.manualTarget ?? ''}" placeholder="自動"></div>`;
+
+  b.moneyForm.innerHTML = `
+    <div class="field"><label>幣別符號</label><input class="input" data-p="currency" value="${esc(p.currency)}"></div>
+    <div class="field"><label>每月飲食預算</label><input class="input" type="number" data-p="budgetMonthly" value="${p.budgetMonthly}"></div>`;
+
+  const paintTdee = () => {
+    const t = N.macroTargets(S.profile);
+    b.tdeeBox.innerHTML = `
+      <div class="totals" style="margin-top:4px">
+        <span class="t-kcal">${t.kcal}<small style="font-size:.9rem"> kcal/日</small></span>
+        <span class="t-macro">BMR ${N.bmr(S.profile)} · TDEE ${N.tdee(S.profile)}</span>
+        <span class="t-macro" style="margin-left:auto">蛋白 ${t.p}g · 碳水 ${t.c}g · 脂肪 ${t.f}g</span>
+      </div>
+      <p class="hint">BMR 用 Mifflin-St Jeor 公式。蛋白質目標以體重計（減脂期 2.0 g/kg，其他 1.6 g/kg），脂肪抓總熱量 27%，其餘給碳水。</p>`;
+  };
+  paintTdee();
+
+  root.addEventListener('change', async (ev) => {
+    const key = ev.target.dataset.p;
+    if (!key) return;
+    let v = ev.target.value;
+    if (['age', 'height', 'weight', 'budgetMonthly'].includes(key)) v = Number(v) || 0;
+    if (key === 'manualTarget') v = v === '' ? null : Number(v);
+    S.profile[key] = v;
+    await db.setKV('profile', S.profile);
+    paintTdee();
+    toast('已儲存設定', 'ok');
+  });
+
+  renderEngineGrid(b.engineGrid2);
+
+  db.countEntries().then(async (n) => {
+    const u = await db.usage();
+    b.dataStats.textContent = `目前 ${n} 筆紀錄${u ? ` · 已用 ${(u.usage / 1048576).toFixed(1)} MB / 可用 ${(u.quota / 1073741824).toFixed(1)} GB` : ''}。匯出不含照片。`;
+  });
+
+  root.addEventListener('click', async (ev) => {
+    const act = ev.target.closest('[data-act]')?.dataset.act;
+    if (act === 'export') {
+      const data = await db.exportAll();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+      a.download = `kcal-export-${dayKey(Date.now())}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+    if (act === 'import') {
+      const inp = document.createElement('input');
+      inp.type = 'file'; inp.accept = 'application/json';
+      inp.onchange = async () => {
+        try {
+          await db.importAll(JSON.parse(await inp.files[0].text()));
+          await loadState(); toast('已匯入', 'ok'); go('today');
+        } catch (e) { toast(e.message, 'err'); }
+      };
+      inp.click();
+    }
+    if (act === 'wipe') {
+      if (!confirm('這會永久刪除這台裝置上所有飲食與記帳紀錄，確定嗎？')) return;
+      await db.wipe(); await loadState(); toast('已清空', 'ok'); go('today');
+    }
+    if (act === 'clear-model-cache') { clearModelCache(); toast('已送出清除快取'); }
+  });
+};
+
+/* -------------------------------- boot ---------------------------------- */
+
+onVision((m) => {
+  const pill = $('#engine-pill'), dot = $('#engine-dot'), label = $('#engine-label');
+  void dot;
+  if (m.type === 'loading') { pill.dataset.state = 'loading'; label.textContent = '載入模型…'; }
+  if (m.type === 'progress') {
+    pill.dataset.state = 'loading';
+    label.textContent = m.pct == null ? '下載中…' : `${m.phase === 'infer' ? '辨識' : '下載'} ${Math.round(m.pct)}%`;
+    const box = $('[data-bind="engineProgress"]');
+    if (box) {
+      box.hidden = false;
+      box.querySelector('i').style.width = `${Math.max(2, m.pct || 0)}%`;
+      box.querySelector('small').textContent = `${m.phase === 'vlm' ? '進階模型' : m.phase === 'base' ? '基礎模型' : '推論'} ${m.detail || ''}`;
+    }
+  }
+  if (m.type === 'ready') {
+    pill.dataset.state = 'ready';
+    label.textContent = `就緒 · ${m.device === 'webgpu' ? 'WebGPU' : 'CPU'}`;
+    const box = $('[data-bind="engineProgress"]'); if (box) box.hidden = true;
+  }
+  if (m.type === 'error') { pill.dataset.state = 'error'; label.textContent = '模型錯誤'; toast(m.message, 'err'); }
+  if (m.type === 'warn') toast(m.message, 'err');
+  if (m.type === 'cache-cleared') toast('模型快取已清除', 'ok');
+});
+
+$('#tabbar').addEventListener('click', (ev) => {
+  const t = ev.target.closest('[data-route]');
+  if (t) go(t.dataset.route);
+});
+
+$('#btn-theme').addEventListener('click', async () => {
+  const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.body.dataset.theme = next;
+  document.querySelector('meta[name=theme-color]').content = next === 'dark' ? '#080b10' : '#f3f6fa';
+  await db.setKV('theme', next);
+});
+
+document.addEventListener('click', (ev) => {
+  if (ev.target.closest('[data-act="close-sheet"]')) closeSheet();
+});
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeSheet(); });
+
+(async function boot() {
+  try {
+    await N.loadFoods();
+    await loadState();
+    go('today');
+    // expose for console debugging / future app shell
+    window.__kcal = { S, db, N, matchFood };
+  } catch (e) {
+    $('#view').innerHTML = `<div class="card"><h2>啟動失敗</h2><p class="hint">${esc(e.message)}</p></div>`;
+  }
+})();
