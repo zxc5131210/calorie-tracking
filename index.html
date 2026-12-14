@@ -134,12 +134,16 @@
           <div class="dz-ico">⌾</div>
           <strong>拍照或選擇食物照片</strong>
           <small class="muted">建議從斜上方 45° 拍，並讓碗盤邊緣完整入鏡 — 分量估算靠容器當比例尺</small>
-          <div class="dz-btns">
-            <button class="btn btn-primary" data-act="pick">從圖庫選擇</button>
-            <button class="btn btn-ghost" data-act="camera">開啟相機</button>
-          </div>
         </div>
-        <img data-bind="preview" alt="預覽" hidden>
+        <img data-bind="preview" alt="已選擇的食物照片" hidden>
+      </div>
+      <!-- Outside the dropzone on purpose: when a photo is loaded these used to
+           sit on top of it behind a dark blur, hiding the very thing the user
+           needs to check. -->
+      <div class="dz-btns">
+        <button class="btn btn-primary" data-act="pick">從圖庫選擇</button>
+        <button class="btn btn-ghost" data-act="camera">開啟相機</button>
+        <button class="btn btn-ghost" data-act="reanalyze" data-bind="reanalyzeBtn" hidden>重新辨識</button>
       </div>
       <div class="camera-live" data-bind="cameraLive" hidden>
         <video data-bind="video" playsinline muted></video>

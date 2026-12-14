@@ -215,6 +215,7 @@ RENDERERS.scan = (b, root) => {
     if (act === 'camera') startCamera(b);
     if (act === 'camera-off') stopCamera(b);
     if (act === 'shutter') await shutter(b);
+    if (act === 'reanalyze') await runAnalysis(b);
     if (act === 'add-item') addItemSheet(b);
     if (act === 'save-meal') await saveMealSheet();
   });
@@ -229,9 +230,17 @@ RENDERERS.scan = (b, root) => {
     if (f?.type.startsWith('image/')) handlePhoto(f, b);
   });
 
-  if (S.scan.url) { b.preview.src = S.scan.url; b.preview.hidden = false; dz.classList.add('has-img'); }
+  if (S.scan.url) showPreview(b);
   if (S.scan.items.length) renderResults(b);
 };
+
+/** Swap the dropzone over to photo-frame mode and reveal the re-run button. */
+function showPreview(b) {
+  b.preview.src = S.scan.url;
+  b.preview.hidden = false;
+  b.dropzone.classList.add('has-img');
+  if (b.reanalyzeBtn) b.reanalyzeBtn.hidden = false;
+}
 
 function renderEngineGrid(el) {
   if (!el) return;
@@ -308,9 +317,7 @@ async function handlePhoto(file, b) {
   S.scan.blob = blob;
   S.scan.url = URL.createObjectURL(blob);
   S.scan.items = [];
-  b.preview.src = S.scan.url;
-  b.preview.hidden = false;
-  b.dropzone.classList.add('has-img');
+  showPreview(b);
 
   if (!visionState().ready) {
     toast('正在載入模型，完成後自動開始辨識');
