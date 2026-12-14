@@ -13,6 +13,25 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const bindsOf = (root) => Object.fromEntries($$('[data-bind]', root).map((el) => [el.dataset.bind, el]));
+/**
+ * The in-flight load marker lives in localStorage, not IndexedDB, specifically
+ * because it has to be written and cleared SYNCHRONOUSLY. Clearing it happens on
+ * pagehide, where an async IndexedDB transaction can easily not commit before
+ * the page is gone -- which made every ordinary "user switched away mid-download"
+ * look like a crash.
+ */
+const ATTEMPT_KEY = 'kcal.engineAttempt';
+const CRASHES_KEY = 'kcal.engineCrashes';
+const markAttempt = (engineId) => {
+  try { localStorage.setItem(ATTEMPT_KEY, JSON.stringify({ engineId, ts: Date.now() })); } catch { /* private mode */ }
+};
+const clearAttempt = () => { try { localStorage.removeItem(ATTEMPT_KEY); } catch { /* ignore */ } };
+const readAttempt = () => {
+  try { return JSON.parse(localStorage.getItem(ATTEMPT_KEY) || 'null'); } catch { return null; }
+};
+const readCrashes = () => Number(localStorage.getItem(CRASHES_KEY) || 0) || 0;
+const writeCrashes = (n) => { try { localStorage.setItem(CRASHES_KEY, String(n)); } catch { /* ignore */ } };
+
 const startOfDay = (d = new Date()) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x.getTime(); };
 const dayKey = (ts) => new Date(ts).toLocaleDateString('sv-SE'); // YYYY-MM-DD
 const fmtMoney = (n) => `${S.profile.currency}${Math.round(n).toLocaleString('zh-TW')}`;
@@ -49,6 +68,7 @@ const S = {
   engineCached: null,   // tier whose weights are known to be in Cache Storage
   engineCrash: null,    // {engineId, count} when a previous load never returned
   engineError: null,    // last engine error, kept visible instead of only in a toast
+  engineCrashes: 0,     // how many loads have been killed outright
   entries: [],
   statsRange: 30,
   logFilter: 'all',
@@ -65,14 +85,26 @@ async function loadState() {
 
   // An attempt marker still present means the previous load never returned --
   // the page died while the runtime was allocating the model. Do not auto-retry.
-  const attempt = await db.getKV('engineAttempt', null);
+  // A marker found HERE means the previous load never returned and the page did
+  // not get the chance to clear it -- so this boot follows a kill, not a normal
+  // navigation (pagehide clears it on the way out, see below).
+  //
+  // Earlier this also resurrected the banner on every later boot while
+  // engineCrashes stayed above zero, which left the app permanently refusing to
+  // load with nothing but '上次載入中斷' on screen. The count is now only used
+  // for the wording and for giving up on auto-load after repeated kills.
+  const attempt = readAttempt();
+  S.engineCrashes = readCrashes();
   if (attempt?.engineId) {
-    const count = (await db.getKV('engineCrashes', 0)) + 1;
-    await db.setKV('engineCrashes', count);
-    await db.setKV('engineAttempt', null);
-    S.engineCrash = { engineId: attempt.engineId, count };
-  } else if (await db.getKV('engineCrashes', 0)) {
-    S.engineCrash = { engineId: await db.getKV('engineCached', S.engineId), count: await db.getKV('engineCrashes', 0) };
+    S.engineCrashes += 1;
+    writeCrashes(S.engineCrashes);
+    clearAttempt();
+    S.engineCrash = { engineId: attempt.engineId, count: S.engineCrashes };
+    // A tier that just killed the page should not be the one we come back to.
+    if (attempt.engineId !== 'none') {
+      S.engineId = 'none';
+      await db.setKV('engineId', 'none');
+    }
   }
   N.setCustomFoods(await db.getKV('customFoods', []));
   const theme = await db.getKV('theme', 'dark');
@@ -348,23 +380,22 @@ function paintEngineCard(b) {
     b.engineChip.textContent = '上次載入中斷';
     b.engineChip.className = 'chip warn';
     b.engineHint.innerHTML =
-      `上次載入 <b>${esc(crashed?.name ?? S.engineCrash.engineId)}</b> 時這個分頁被瀏覽器回收了`
-      + `（已連續 ${S.engineCrash.count} 次）。模型是在下載結束、建立推論 session 的那一刻才整個進記憶體，`
-      + '記憶體不足的裝置會剛好在那裡被回收 —— 所以這次不會自動重試，免得一直重載。'
-      + '<br><button class="btn btn-sm btn-primary" data-use-base style="margin-top:8px">改用「基礎」（最省記憶體）</button>'
-      + ' <button class="btn btn-sm btn-ghost" data-load-engine style="margin-top:8px">仍要再試一次</button>';
-    b.engineHint.querySelector('[data-use-base]')?.addEventListener('click', async () => {
-      S.engineId = 'none';
-      S.engineCrash = null;
-      await db.setKV('engineId', 'none');
-      await db.setKV('engineCrashes', 0);
-      renderEngineGrid(b.engineGrid);
-      loadEngine();
-    });
+      `上次載入 <b>${esc(crashed?.name ?? S.engineCrash.engineId)}</b> 時被中斷`
+      + `（累計 ${S.engineCrash.count} 次）—— 這次開機時發現上一輪的載入紀錄還留著，代表它沒有正常結束。`
+      + '<br>模型是在下載結束、建立推論 session 的那一刻才整個進記憶體，記憶體不足的裝置會剛好在那裡被回收，'
+      + '而且這種回收不會留下任何錯誤訊息。所以這次不自動重試，免得一直重載。'
+      + (S.engineId === 'none' && S.engineCrash.engineId !== 'none'
+        ? '<br>已幫你切回最省記憶體的<b>基礎</b>檔位。' : '')
+      + '<br><button class="btn btn-sm btn-primary" data-load-engine style="margin-top:8px">載入「'
+      + esc((ENGINES.find((e) => e.id === S.engineId) || ENGINES[0]).name) + '」</button>'
+      + ' <button class="btn btn-sm btn-ghost" data-act="selftest" style="margin-top:8px">連線自我檢測</button>';
     b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', async () => {
       S.engineCrash = null;
-      await db.setKV('engineCrashes', 0);
       loadEngine();
+    });
+    b.engineHint.querySelector('[data-act="selftest"]')?.addEventListener('click', () => {
+      toast('檢測中…結果顯示在設定頁');
+      runSelftest();
     });
     return;
   }
@@ -465,18 +496,20 @@ function paintProgress(b) {
  * stays off until the user asks for it explicitly.
  */
 async function loadEngine() {
-  await db.setKV('engineAttempt', { engineId: S.engineId, ts: Date.now() }).catch(() => {});
+  markAttempt(S.engineId);
   try {
     await initEngine(S.engineId);
     S.engineCached = S.engineId;
     S.engineCrash = null;
-    await db.setKV('engineAttempt', null).catch(() => {});
-    await db.setKV('engineCrashes', 0).catch(() => {});
+    S.engineCrashes = 0;
+    clearAttempt();
+    writeCrashes(0);
     await db.setKV('engineCached', S.engineId).catch(() => {});
     toast('模型已就緒', 'ok');
     return true;
   } catch (e) {
-    await db.setKV('engineAttempt', null).catch(() => {});
+    // A load that fails with an actual error is not a kill: it returned.
+    clearAttempt();
     toast(e.message, 'err');
     return false;
   }
@@ -1416,6 +1449,19 @@ document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-act="close-sheet"]')) closeSheet();
 });
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeSheet(); });
+
+/**
+ * Clear the in-flight load marker when the page is leaving normally.
+ *
+ * This is what separates "the user switched away during a 200 MB download" from
+ * "the renderer was killed". pagehide runs on navigation and tab close; a
+ * memory kill does not run it. Without this, closing the tab mid-download
+ * looked identical to a crash and permanently disabled auto-load -- the app
+ * then showed nothing but 上次載入中斷 and never loaded anything again.
+ */
+window.addEventListener('pagehide', () => {
+  if (visionState().loading) clearAttempt();
+});
 
 (async function boot() {
   try {
