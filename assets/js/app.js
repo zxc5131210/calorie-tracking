@@ -1444,7 +1444,7 @@ RENDERERS.settings = (b, root) => {
     b.cloudHint.innerHTML = on
       ? '拍照頁會出現「☁ 雲端辨識」按鈕。模型只負責認菜，分量與熱量仍由本機計算。'
         + '<br><b>照片會上傳到你自己的 AWS 處理</b> —— 本機引擎仍可用，兩者隨時可切換。'
-      : '先在專案的 <code>server/</code> 跑 <code>./deploy.sh</code>，它會印出端點與 token，貼進上面兩格。'
+      : '先在專案的 <code>server/cloudflare/</code> 部署 Worker（見該目錄的 README），把它印出的網址與你設進 <code>APP_TOKEN</code> 的那一串貼進上面兩格。'
         + '<br>token 只存在這台裝置的瀏覽器裡，不會進 git、也不在公開網站的程式碼中。';
   };
   paintCloud();
@@ -1522,9 +1522,17 @@ RENDERERS.settings = (b, root) => {
         b.cloudHint.innerHTML = '<b style="color:var(--accent)">連線成功</b> —— 端點、CORS 與 token 都正確。';
         toast('雲端連線成功', 'ok');
       } catch (e) {
+        // Kept in step with what the proxy actually returns. This used to talk
+        // about Bedrock model access, which stopped being true the moment the
+        // backend moved to Cloudflare -- a diagnosis pointing at the wrong
+        // system costs more time than no diagnosis at all.
         b.cloudHint.innerHTML = `<b style="color:var(--danger)">測試失敗：${esc(e.message)}</b>`
-          + '<br>401 代表 token 不對；403 代表該 AWS 帳號還沒開通那個 Bedrock 模型；'
-          + 'CORS 或 Failed to fetch 代表端點的 AllowOrigins 沒包含這個網域。';
+          + '<br>對照：<b>401</b> = 這裡填的 token 與後端的 APP_TOKEN 不符。'
+          + '<b>500</b> = 後端沒設模型金鑰。'
+          + '<b>502 + API key</b> = 供應商拒絕那把金鑰（無效或沒額度）。'
+          + '<b>502 + model</b> = 模型 id 問題，後端會自動改抓現有模型，若持續出現請重新部署。'
+          + '<b>Failed to fetch 或 CORS</b> = 後端的 ALLOWED_ORIGIN 沒包含你現在這個網域'
+          + `（目前是 <code>${esc(location.origin)}</code>）。`;
         toast(`測試失敗：${e.message}`, 'err');
       }
     }
