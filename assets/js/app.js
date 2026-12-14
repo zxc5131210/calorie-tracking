@@ -45,6 +45,7 @@ const S = {
   statsRange: 30,
   logFilter: 'all',
   logQuery: '',
+  progress: null,   // last download-progress event, so the bar survives navigation
   scan: { blob: null, url: null, items: [], meta: null, busy: false, stream: null },
 };
 
@@ -206,6 +207,7 @@ function wireEntryList(el) {
 RENDERERS.scan = (b, root) => {
   renderEngineGrid(b.engineGrid);
   paintEngineCard(b);
+  paintProgress(b);
 
   const fileInput = b.fileInput;
   const dz = b.dropzone;
@@ -276,28 +278,59 @@ function renderEngineGrid(el) {
 function paintEngineCard(b) {
   const vs = visionState();
   if (!b || !b.engineChip) return;
-  const eng = ENGINES.find((e) => e.id === S.engineId) || ENGINES[0];
-  if (vs.ready) {
+  const nameOf = (id) => ENGINES.find((e) => e.id === id)?.name || '—';
+  const chosen = ENGINES.find((e) => e.id === S.engineId) || ENGINES[0];
+  const pending = vs.pendingEngineId ? ENGINES.find((e) => e.id === vs.pendingEngineId) : null;
+
+  if (vs.loading && vs.ready) {
+    // An engine is already usable; this is a background upgrade.
+    b.engineChip.textContent = `可用（${nameOf(vs.activeEngineId)}）· 下載「${pending?.name ?? chosen.name}」中`;
+    b.engineChip.className = 'chip warn';
+  } else if (vs.loading) {
+    b.engineChip.textContent = `載入「${pending?.name ?? chosen.name}」中…`;
+    b.engineChip.className = 'chip warn';
+  } else if (vs.ready) {
     b.engineChip.textContent = `已就緒 · ${vs.device === 'webgpu' ? 'WebGPU' : 'WASM (CPU)'}`;
     b.engineChip.className = 'chip ok';
-  } else if (vs.loading) {
-    b.engineChip.textContent = `載入「${eng.name}」中…`;
-    b.engineChip.className = 'chip warn';
   } else {
     b.engineChip.textContent = '尚未載入';
     b.engineChip.className = 'chip';
   }
+
   if (!b.engineHint) return;
-  if (vs.ready) {
-    b.engineHint.innerHTML = `目前引擎：<b>${esc(eng.name)}</b>${vs.vlm ? `（含 ${esc(vs.vlm.split('/').pop())}）` : ''}。`
-      + (vs.device === 'wasm' ? '這台裝置沒有 WebGPU，改用 CPU 推論，速度會慢不少。' : '');
-  } else if (vs.loading) {
-    b.engineHint.innerHTML = `正在下載並初始化 <b>${esc(eng.name)}</b>（${esc(eng.size)}）。可以留在這一頁看進度，完成後會通知你。`;
+  if (vs.loading) {
+    b.engineHint.innerHTML = `正在背景下載 <b>${esc(pending?.name ?? chosen.name)}</b>（${esc(pending?.size ?? chosen.size)}）。`
+      + '切到別的頁面不會中斷，已下載完成的檔案也會留在快取，中途離開下次接續。'
+      + (vs.ready ? `目前仍可用 <b>${esc(nameOf(vs.activeEngineId))}</b> 辨識。` : '');
+  } else if (vs.ready) {
+    b.engineHint.innerHTML = `目前引擎：<b>${esc(nameOf(vs.activeEngineId))}</b>${vs.vlm ? `（含 ${esc(vs.vlm.split('/').pop())}）` : ''}。`
+      + (vs.device === 'wasm' ? '這台裝置沒有 WebGPU，改用 CPU 推論，速度會慢不少。' : '')
+      + (S.engineId !== vs.activeEngineId ? ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入已選的檔位</button>' : '');
   } else {
-    b.engineHint.innerHTML = `已選擇 <b>${esc(eng.name)}</b>（${esc(eng.size)}）。第一次使用需要下載模型權重，之後會留在瀏覽器快取、離線可用。`
+    b.engineHint.innerHTML = `已選擇 <b>${esc(chosen.name)}</b>（${esc(chosen.size)}）。第一次使用需要下載模型權重，之後會留在瀏覽器快取、離線可用。`
       + ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入模型</button>';
-    b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', loadEngine);
   }
+  b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', loadEngine);
+}
+
+const fmtMB = (bytes) => `${(bytes / 1048576).toFixed(bytes > 104857600 ? 0 : 1)} MB`;
+
+/** Paint the download bar from the last progress event seen. */
+function paintProgress(b) {
+  const box = b?.engineProgress;
+  if (!box) return;
+  const p = S.progress;
+  if (!p) { box.hidden = true; return; }
+  box.hidden = false;
+  box.querySelector('i').style.width = `${Math.max(2, p.pct || 0)}%`;
+  // The step counter matters: a two-part load restarts the bar at the boundary,
+  // and without "1/2" / "2/2" that reads as the bar jumping around at random.
+  const step = p.steps > 1 ? `步驟 ${p.step}/${p.steps} · ` : '';
+  const what = p.model || (p.phase === 'vlm' ? '進階模型' : '基礎模型');
+  const pct = p.pct == null ? '' : ` ${Math.round(p.pct)}%`;
+  const bytes = p.total ? ` · ${fmtMB(p.loaded)} / ${fmtMB(p.total)}` : '';
+  const files = p.files ? ` · 檔案 ${p.done}/${p.files}` : '';
+  box.querySelector('small').textContent = `${step}${what}${pct}${bytes}${files}`;
 }
 
 function loadEngine() {
@@ -977,6 +1010,7 @@ RENDERERS.settings = (b, root) => {
 
   renderEngineGrid(b.engineGrid);
   paintEngineCard(b);
+  paintProgress(b);
 
   const paintCustom = () => {
     const list = N.customFoods();
@@ -1043,29 +1077,43 @@ onVision((m) => {
   const pill = $('#engine-pill'), label = $('#engine-label');
   const b = bindsOf($('#view'));
 
-  if (m.type === 'loading') { pill.dataset.state = 'loading'; label.textContent = '載入模型…'; }
-  if (m.type === 'progress') {
+  if (m.type === 'loading') {
+    S.progress = null;
     pill.dataset.state = 'loading';
-    label.textContent = m.pct == null ? '下載中…' : `${m.phase === 'infer' ? '辨識' : '下載'} ${Math.round(m.pct)}%`;
-    if (b.engineProgress) {
-      b.engineProgress.hidden = false;
-      b.engineProgress.querySelector('i').style.width = `${Math.max(2, m.pct || 0)}%`;
-      b.engineProgress.querySelector('small').textContent =
-        `${m.phase === 'vlm' ? '進階模型' : m.phase === 'base' ? '基礎模型' : '推論'} ${m.detail || ''}`;
-    }
+    label.textContent = `下載 ${m.engine.name}…`;
+  }
+  if (m.type === 'progress') {
+    // Kept in state so navigating away and back repaints the bar where it was
+    // instead of hiding it -- the download never stopped, only the view changed.
+    S.progress = m;
+    pill.dataset.state = 'loading';
+    label.textContent = m.pct == null ? '下載中…' : `下載 ${Math.round(m.pct)}%`;
+    paintProgress(b);
+  }
+  if (m.type === 'infer') {
+    pill.dataset.state = 'loading';
+    label.textContent = `辨識 ${Math.round(m.pct)}%`;
   }
   if (m.type === 'ready') {
+    S.progress = null;
     pill.dataset.state = 'ready';
     label.textContent = `就緒 · ${m.device === 'webgpu' ? 'WebGPU' : 'CPU'}`;
-    if (b.engineProgress) b.engineProgress.hidden = true;
+    paintProgress(b);
   }
-  if (m.type === 'error') { pill.dataset.state = 'error'; label.textContent = '模型錯誤'; toast(m.message, 'err'); }
+  if (m.type === 'error') {
+    S.progress = null;
+    pill.dataset.state = 'error';
+    label.textContent = '模型錯誤';
+    paintProgress(b);
+    toast(m.message, 'err');
+  }
   if (m.type === 'warn') toast(m.message, 'err');
   if (m.type === 'cache-cleared') toast('模型快取已清除', 'ok');
 
-  // Keep the card in step with the engine. Skipped for 'progress' so a chatty
-  // download does not rebuild the hint markup dozens of times a second.
-  if (m.type !== 'progress') paintEngineCard(b);
+  // Keep the card in step with the engine. Skipped for 'progress' and 'infer'
+  // so a chatty download does not rebuild the hint markup dozens of times a
+  // second -- paintProgress() handles those.
+  if (m.type !== 'progress' && m.type !== 'infer') paintEngineCard(b);
 });
 
 $('#tabbar').addEventListener('click', (ev) => {

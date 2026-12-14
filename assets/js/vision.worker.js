@@ -31,10 +31,23 @@ let vlm = null;         // optional VLM pipeline
 let loadedVlmId = null;
 let device = 'wasm';
 
+/**
+ * Generation counter for engine loads.
+ *
+ * self.onmessage is async, so tapping a second model while the first is still
+ * downloading used to run two init() calls concurrently -- and the second one's
+ * first act was to dispose the pipeline the first was still loading, which
+ * killed the download outright. Every load now takes a generation number and
+ * drops its own progress events and its own result the moment a newer load has
+ * started, so a superseded download can never touch shared state.
+ */
+let gen = 0;
+let currentReq = null;   // echoed back on every event so the main thread can
+                         // discard anything from a load it has moved on from
+
 const BASE_MODEL = 'Xenova/siglip-base-patch16-224';
 
 const post = (msg, transfer) => self.postMessage(msg, transfer || []);
-const progress = (phase, pct, detail) => post({ type: 'progress', phase, pct, detail });
 
 async function loadLib() {
   if (T) return T;
@@ -58,62 +71,186 @@ async function detectDevice() {
   return 'wasm';
 }
 
-function progressCb(phase) {
-  return (e) => {
-    if (e.status === 'progress_total' && typeof e.progress === 'number') {
-      progress(phase, e.progress, e.file || '');
-    } else if (e.status === 'progress' && e.total) {
-      progress(phase, (e.loaded / e.total) * 100, e.file || '');
-    } else if (e.status === 'initiate') {
-      progress(phase, null, e.file || '');
-    }
+/* ------------------------------ progress ------------------------------- */
+
+/**
+ * Byte-accurate, monotonic progress for one load generation.
+ *
+ * The library emits two independent progress signals: a per-file `progress` and
+ * (v4) an aggregate `progress_total`. Feeding both into one bar is what made it
+ * jump -- the bar restarted from 0 on every file. A tracker locks onto whichever
+ * signal it sees first and ignores the other for the rest of the load.
+ */
+function makeTracker(myGen) {
+  const files = new Map();      // file -> { loaded, total }
+  let useTotal = false;
+  let step = 1, steps = 1, model = '';
+  let expected = 0;             // byte total known BEFORE the step starts
+
+  /**
+   * No monotonic clamp here on purpose. Clamping kept the bar from ever moving
+   * backwards, but it then pinned the percentage at an early high-water mark
+   * and stopped agreeing with the byte readout beside it ("100% · 5.0 MB /
+   * 6.0 MB"). A percentage that lies is worse than one that settles.
+   *
+   * Instead the denominator is fixed up front from ModelRegistry (see
+   * expectedBytes), which makes the figure both exact and monotonic, since
+   * `loaded` only ever grows. When that is unavailable the running sum of file
+   * totals is used, which can still dip for the first moment while files
+   * register -- accepted, because the alternative is a number that is wrong.
+   */
+  const emit = (phase, pct, detail, bytes) => {
+    if (myGen !== gen) return;  // superseded: stay silent
+    const p = pct == null ? null : Math.max(0, Math.min(100, pct));
+    post({ type: 'progress', gen: myGen, req: currentReq, phase, pct: p, detail, step, steps, model, ...bytes });
+  };
+
+  return {
+    /**
+     * Start a new step. The bar legitimately restarts here -- a two-part load
+     * (base model then VLM) cannot share one byte total. So the step number and
+     * the model name travel with every event and the UI labels them, instead of
+     * the bar silently dropping to zero with no explanation.
+     */
+    beginStep(phase, { index, count, label, expectedBytes: exp = 0 }) {
+      files.clear(); useTotal = false;
+      step = index; steps = count; model = label; expected = exp;
+      emit(phase, 0, label, exp ? { loaded: 0, total: exp } : {});
+    },
+    /** Force the step to read 100%: cached files may never report their bytes. */
+    completeStep(phase) {
+      emit(phase, 100, model, expected ? { loaded: expected, total: expected } : {});
+    },
+    callback: (phase) => (e) => {
+      if (myGen !== gen) return;
+
+      if (e.status === 'progress_total') {
+        useTotal = true;
+        emit(phase, typeof e.progress === 'number' ? e.progress : null, e.file || '', {});
+        return;
+      }
+      if (useTotal) return;       // an aggregate signal exists; ignore per-file
+
+      if (e.status === 'initiate') files.set(e.file, { loaded: 0, total: 0 });
+      else if (e.status === 'progress') files.set(e.file, { loaded: e.loaded || 0, total: e.total || 0 });
+      else if (e.status === 'done') {
+        const f = files.get(e.file);
+        if (f && f.total) f.loaded = f.total;
+      } else return;
+
+      let loaded = 0, total = 0, done = 0, fracSum = 0;
+      for (const f of files.values()) {
+        loaded += f.loaded; total += f.total;
+        if (f.total) fracSum += Math.min(1, f.loaded / f.total);
+        if (f.total && f.loaded >= f.total) done += 1;
+      }
+      // Preferred: the fixed up-front total, so the figure only ever climbs.
+      // Fallback (no ModelRegistry): average each file's own fraction rather
+      // than dividing summed bytes by a summed total -- the summed total grows
+      // as files register, which makes the ratio drop even though nothing went
+      // backwards. Averaging fractions over a file count that is known from the
+      // initiate events avoids that sawtooth.
+      const pct = expected ? (loaded / expected) * 100
+        : files.size ? (fracSum / files.size) * 100
+          : null;
+      emit(phase, pct, e.file || '',
+        { loaded, total: expected || total, files: files.size, done });
+    },
   };
 }
 
 /* --------------------------------- init -------------------------------- */
 
-async function init({ vlmId }) {
+async function init({ vlmId, req }) {
+  const myGen = ++gen;
+  currentReq = req ?? myGen;
+  const stale = () => myGen !== gen;
+  const tracker = makeTracker(myGen);
+  const done = (extra) => post({ type: 'ready', gen: myGen, req, device, vlm: loadedVlmId, ...extra });
+
   await loadLib();
+  if (stale()) return;
+
   device = await detectDevice();
   T.env.allowLocalModels = false;
   if ('useWasmCache' in T.env) T.env.useWasmCache = true;
   if (T.env.backends?.onnx?.wasm) T.env.backends.onnx.wasm.numThreads = 1; // no COEP on GitHub Pages
 
+  const wantsVlm = !!(vlmId && vlmId !== 'none' && loadedVlmId !== vlmId);
+  const steps = (zeroShot ? 0 : 1) + (wantsVlm ? 1 : 0) || 1;
+  let stepNo = 0;
+
   if (!zeroShot) {
-    progress('base', 0, BASE_MODEL);
-    zeroShot = await T.pipeline('zero-shot-image-classification', BASE_MODEL, {
-      device,
-      dtype: device === 'webgpu' ? 'fp16' : 'q8',
-      progress_callback: progressCb('base'),
+    const dtype = device === 'webgpu' ? 'fp16' : 'q8';
+    tracker.beginStep('base', {
+      index: ++stepNo, count: steps, label: '基礎辨識模型',
+      expectedBytes: await expectedBytes('zero-shot-image-classification', BASE_MODEL, dtype),
     });
-    progress('base', 100, '');
+    if (stale()) return;
+    const next = await T.pipeline('zero-shot-image-classification', BASE_MODEL, {
+      device, dtype, progress_callback: tracker.callback('base'),
+    });
+    if (stale()) { next.dispose?.(); return; }
+    zeroShot = next;
+    tracker.completeStep('base');
   }
 
-  if (vlmId && vlmId !== 'none' && loadedVlmId !== vlmId) {
-    try {
-      if (vlm?.dispose) await vlm.dispose();
-      vlm = null; loadedVlmId = null;
-      progress('vlm', 0, vlmId);
-      vlm = await T.pipeline('image-text-to-text', vlmId, {
-        device,
-        dtype: device === 'webgpu' ? 'q4f16' : 'q4',
-        progress_callback: progressCb('vlm'),
+  if (vlmId && vlmId !== 'none') {
+    if (wantsVlm) {
+      const dtype = device === 'webgpu' ? 'q4f16' : 'q4';
+      tracker.beginStep('vlm', {
+        index: ++stepNo, count: steps, label: vlmId.split('/').pop(),
+        expectedBytes: await expectedBytes('image-text-to-text', vlmId, dtype),
       });
-      loadedVlmId = vlmId;
-      progress('vlm', 100, '');
-    } catch (e) {
-      vlm = null; loadedVlmId = null;
-      post({ type: 'warn', message: `進階模型載入失敗，改用基礎引擎：${e.message || e}` });
+      if (stale()) return;
+      try {
+        // Load into a local first. The currently working engine is only torn
+        // down once the replacement is actually in hand, so a failed or
+        // superseded switch never leaves the app with no engine at all.
+        const next = await T.pipeline('image-text-to-text', vlmId, {
+          device, dtype, progress_callback: tracker.callback('vlm'),
+        });
+        if (stale()) { next.dispose?.(); return; }
+        if (vlm?.dispose) await vlm.dispose();
+        vlm = next;
+        loadedVlmId = vlmId;
+        tracker.completeStep('vlm');
+      } catch (e) {
+        if (stale()) return;
+        post({ type: 'warn', gen: myGen, message: `進階模型載入失敗，改用基礎引擎：${e.message || e}` });
+      }
     }
-  } else if (vlmId === 'none' && vlm) {
-    if (vlm.dispose) await vlm.dispose();
+  } else if (vlm) {
+    const old = vlm;
     vlm = null; loadedVlmId = null;
+    if (old.dispose) await old.dispose();
   }
 
-  post({ type: 'ready', device, vlm: loadedVlmId });
+  if (stale()) return;
+  done();
 }
 
 /* ------------------------------- measuring ------------------------------ */
+
+/**
+ * Total download size of one pipeline, asked for BEFORE the download starts.
+ *
+ * This is what makes the progress bar honest: with a fixed denominator the
+ * percentage only ever climbs, whereas summing file totals as they register
+ * means the denominator grows under you and the figure drops. Returns 0 when
+ * ModelRegistry is unavailable (v3 fallback) or any lookup fails, and the
+ * tracker falls back to the running sum.
+ */
+async function expectedBytes(task, id, dtype) {
+  try {
+    if (!T.ModelRegistry) return 0;
+    const files = await T.ModelRegistry.get_pipeline_files(task, id, { dtype });
+    const metas = await Promise.all(
+      files.map((f) => T.ModelRegistry.get_file_metadata(id, f).catch(() => null)),
+    );
+    return metas.reduce((s, m) => s + (m?.size || 0), 0);
+  } catch { return 0; }
+}
 
 async function estimateSize(vlmId) {
   try {
@@ -166,18 +303,21 @@ const VLM_PROMPT =
   'container: <one of: rice bowl, soup bowl, noodle bowl, small plate, dinner plate, large platter, lunch box, tray, mug, cup, glass, can, pieces>\n' +
   'count: <how many servings or pieces are visible, a number>';
 
+/** Inference progress is a separate channel from download progress. */
+const step = (pct, detail) => post({ type: 'infer', pct, detail });
+
 async function analyze({ blob, foodPrompts, containerPrompts, fillPrompts }) {
   if (!zeroShot) throw new Error('模型尚未載入');
   const t0 = performance.now();
   const img = await T.RawImage.fromBlob(blob);
 
-  progress('infer', 10, '辨識食物種類');
+  step(10, '辨識食物種類');
   const foodRes = await zeroShot(img, foodPrompts);
 
-  progress('infer', 55, '判斷盛裝容器');
+  step(55, '判斷盛裝容器');
   const contRes = await zeroShot(img, containerPrompts.map((c) => c.prompt));
 
-  progress('infer', 80, '判斷盛裝比例');
+  step(80, '判斷盛裝比例');
   const fillRes = await zeroShot(img, fillPrompts.map((f) => f.prompt));
 
   const result = {
@@ -194,7 +334,7 @@ async function analyze({ blob, foodPrompts, containerPrompts, fillPrompts }) {
   };
 
   if (vlm) {
-    progress('infer', 90, '進階模型細修');
+    step(90, '進階模型細修');
     try {
       const messages = [{ role: 'user', content: [{ type: 'image', image: img }, { type: 'text', text: VLM_PROMPT }] }];
       const out = await vlm(messages, { max_new_tokens: 72, do_sample: false });
@@ -246,6 +386,9 @@ self.onmessage = async (ev) => {
       post({ type: 'cache-cleared' });
     }
   } catch (e) {
-    post({ type: 'error', message: String(e?.message || e), stack: String(e?.stack || '') });
+    // A superseded load that throws on the way down is not an error the user
+    // needs to see -- a newer load is already running.
+    if (type === 'init' && payload.req != null && payload.req !== gen) return;
+    post({ type: 'error', req: payload.req, message: String(e?.message || e), stack: String(e?.stack || '') });
   }
 };
