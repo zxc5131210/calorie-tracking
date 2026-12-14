@@ -42,6 +42,7 @@ const S = {
   profile: { ...N.DEFAULT_PROFILE },
   engineId: 'none',
   engineCached: null,   // tier whose weights are known to be in Cache Storage
+  engineCrash: null,    // {engineId, count} when a previous load never returned
   entries: [],
   statsRange: 30,
   logFilter: 'all',
@@ -55,6 +56,18 @@ async function loadState() {
   S.engineId = await db.getKV('engineId', 'none');
   S.engineCached = await db.getKV('engineCached', null);
   N.setRecogniseScope(await db.getKV('recogniseScope', 'core'));
+
+  // An attempt marker still present means the previous load never returned --
+  // the page died while the runtime was allocating the model. Do not auto-retry.
+  const attempt = await db.getKV('engineAttempt', null);
+  if (attempt?.engineId) {
+    const count = (await db.getKV('engineCrashes', 0)) + 1;
+    await db.setKV('engineCrashes', count);
+    await db.setKV('engineAttempt', null);
+    S.engineCrash = { engineId: attempt.engineId, count };
+  } else if (await db.getKV('engineCrashes', 0)) {
+    S.engineCrash = { engineId: await db.getKV('engineCached', S.engineId), count: await db.getKV('engineCrashes', 0) };
+  }
   N.setCustomFoods(await db.getKV('customFoods', []));
   const theme = await db.getKV('theme', 'dark');
   document.body.dataset.theme = theme;
@@ -276,6 +289,7 @@ function renderEngineGrid(el) {
         <span class="eo-title">${esc(e.name)} <span class="badge ${e.badge}">${e.badge === 'rec' ? '建議' : e.badge === 'gpu' ? 'WebGPU' : '必備'}</span></span>
         <span class="eo-desc">${esc(e.desc)}</span>
         <span class="eo-meta">${esc(e.size)}${e.vlmId ? ` · ${esc(e.vlmId.split('/').pop())}` : ''}</span>
+        ${tierTooBig(e) ? `<span class="eo-meta" style="color:var(--danger)">⚠ 這台裝置記憶體約 ${navigator.deviceMemory} GB，這一檔需要 ${e.needGB} GB 以上，載入可能讓分頁被回收</span>` : ''}
       </span>
     </button>`).join('');
   el.onclick = (ev) => {
@@ -285,6 +299,8 @@ function renderEngineGrid(el) {
     // same tick as the tap -- awaiting IndexedDB before touching the DOM makes
     // the UI lag behind the tap for as long as the write takes.
     S.engineId = id;
+    S.engineCrash = null;   // an explicit tap is consent to try again
+    db.setKV('engineCrashes', 0).catch(() => {});
     $$('.engine-opt', el).forEach((o) => o.classList.toggle('is-active', o.dataset.engine === id));
     loadEngine();
     db.setKV('engineId', id).catch((e) => toast(`選擇無法保存：${e.message}`, 'err'));
@@ -320,6 +336,33 @@ function paintEngineCard(b) {
   }
 
   if (!b.engineHint) return;
+
+  if (S.engineCrash && !vs.ready && !vs.loading) {
+    const crashed = ENGINES.find((e) => e.id === S.engineCrash.engineId);
+    b.engineChip.textContent = '上次載入中斷';
+    b.engineChip.className = 'chip warn';
+    b.engineHint.innerHTML =
+      `上次載入 <b>${esc(crashed?.name ?? S.engineCrash.engineId)}</b> 時這個分頁被瀏覽器回收了`
+      + `（已連續 ${S.engineCrash.count} 次）。模型是在下載結束、建立推論 session 的那一刻才整個進記憶體，`
+      + '記憶體不足的裝置會剛好在那裡被回收 —— 所以這次不會自動重試，免得一直重載。'
+      + '<br><button class="btn btn-sm btn-primary" data-use-base style="margin-top:8px">改用「基礎」（最省記憶體）</button>'
+      + ' <button class="btn btn-sm btn-ghost" data-load-engine style="margin-top:8px">仍要再試一次</button>';
+    b.engineHint.querySelector('[data-use-base]')?.addEventListener('click', async () => {
+      S.engineId = 'none';
+      S.engineCrash = null;
+      await db.setKV('engineId', 'none');
+      await db.setKV('engineCrashes', 0);
+      renderEngineGrid(b.engineGrid);
+      loadEngine();
+    });
+    b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', async () => {
+      S.engineCrash = null;
+      await db.setKV('engineCrashes', 0);
+      loadEngine();
+    });
+    return;
+  }
+
   if (vs.loading) {
     b.engineHint.innerHTML = `正在背景下載 <b>${esc(pending?.name ?? chosen.name)}</b>（${esc(pending?.size ?? chosen.size)}）。`
       + '切到別的頁面不會中斷，已下載完成的檔案也會留在快取，中途離開下次接續。'
@@ -356,39 +399,70 @@ function paintProgress(b) {
   box.querySelector('small').textContent = `${step}${what}${pct}${bytes}${files}`;
 }
 
-function loadEngine() {
-  // initEngine() emits 'loading' synchronously, and the vision event handler
-  // repaints the card from that -- so do NOT paint here first, or the card is
-  // rendered from a state where loading is still false.
-  const p = initEngine(S.engineId);
-  return p
-    .then(() => {
-      // Remember that this tier's weights are in Cache Storage, so the next
-      // visit can bring it up automatically at no data cost.
-      S.engineCached = S.engineId;
-      db.setKV('engineCached', S.engineId).catch(() => {});
-      toast('模型已就緒', 'ok');
-    })
-    .catch((e) => toast(e.message, 'err'));
+/**
+ * Load the chosen tier, with a crash-loop breaker around it.
+ *
+ * ONNX Runtime materialises the whole model when it creates the session, which
+ * is at the END of the download -- so peak memory lands exactly on "finished
+ * loading". iOS evicts the tab at that peak and reloads it, and once auto-load
+ * existed, the reload started the same load again and hit the same peak: a
+ * one-off crash became an endless reload loop.
+ *
+ * So an attempt marker is written (and awaited, so it is durable) BEFORE the
+ * heavy work and cleared on success. A marker still present at boot means the
+ * previous attempt never returned -- the page died mid-load -- and auto-load
+ * stays off until the user asks for it explicitly.
+ */
+async function loadEngine() {
+  await db.setKV('engineAttempt', { engineId: S.engineId, ts: Date.now() }).catch(() => {});
+  try {
+    await initEngine(S.engineId);
+    S.engineCached = S.engineId;
+    S.engineCrash = null;
+    await db.setKV('engineAttempt', null).catch(() => {});
+    await db.setKV('engineCrashes', 0).catch(() => {});
+    await db.setKV('engineCached', S.engineId).catch(() => {});
+    toast('模型已就緒', 'ok');
+    return true;
+  } catch (e) {
+    await db.setKV('engineAttempt', null).catch(() => {});
+    toast(e.message, 'err');
+    return false;
+  }
 }
 
 /**
  * Bring the chosen tier up without the user having to press anything.
  *
- * Auto-starts when the weights are already cached (instant, no download) or on
- * an unmetered connection. The one case that still asks first is a first-ever
- * download on a connection the browser reports as metered or data-saving --
- * pulling 1.8 GB over someone's cellular plan unprompted is not a default worth
- * having.
+ * Refuses after a crash, refuses on a metered connection for a first download,
+ * and refuses a tier this device does not have the memory for. Auto-starting
+ * something that may kill the page is how the reload loop happened.
  */
 function autoLoadEngine() {
   const vs = visionState();
   if (vs.ready || vs.loading) return false;
+  if (S.engineCrash) return false;
+  const eng = ENGINES.find((e) => e.id === S.engineId) || ENGINES[0];
+  if (tierTooBig(eng)) return false;
   const conn = navigator.connection;
   const metered = !!(conn && (conn.saveData || /^((slow-)?2g|3g)$/.test(conn.effectiveType || '')));
   if (S.engineCached !== S.engineId && metered) return false;
   loadEngine();
   return true;
+}
+
+/**
+ * Whether this tier is beyond what the device can hold.
+ *
+ * navigator.deviceMemory is a coarse, rounded-down figure and Safari does not
+ * expose it at all, so this can only catch the clear-cut cases. It is still
+ * worth having: loading a 1.8 GB VLM on a 2 GB phone does not fail with an
+ * error, it takes the whole tab down.
+ */
+function tierTooBig(eng) {
+  const gb = navigator.deviceMemory;
+  if (!gb || !eng.needGB) return false;
+  return gb < eng.needGB;
 }
 
 /* --------------------------- photo -> analysis -------------------------- */
@@ -413,8 +487,14 @@ async function handlePhoto(file, b) {
   db.setKV('pendingScan', { blob, ts: Date.now() }).catch(() => {});
 
   if (!visionState().ready) {
+    if (S.engineCrash) {
+      // Do not auto-load after a crash even here: the photo is saved, but
+      // retrying would just reload the page again. Let the card's buttons decide.
+      toast('上次載入模型時分頁被回收，請先在上方選擇引擎', 'err');
+      return;
+    }
     toast('正在載入模型，完成後自動開始辨識');
-    try { await loadEngine(); } catch { return; }
+    if (!await loadEngine()) return;
   }
   await runAnalysis(b);
 }

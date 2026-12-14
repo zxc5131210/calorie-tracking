@@ -4,7 +4,14 @@
 
 import { foodPrompts, containerPrompts, fillPrompts, foods, promptFoods, reconcileContainer, defaultPortion } from './nutrition.js';
 
-/** Selectable engine tiers. Each one is layered on top of the always-on SigLIP base. */
+/**
+ * Selectable engine tiers, layered on top of the always-on SigLIP base.
+ *
+ * needGB is the device memory below which the tier should not be loaded. These
+ * are not download sizes -- a model costs far more resident than on disk,
+ * because the runtime materialises every weight tensor when it creates the
+ * session. Getting this wrong does not produce an error, it takes the tab down.
+ */
 export const ENGINES = [
   {
     id: 'none',
@@ -12,6 +19,7 @@ export const ENGINES = [
     badge: 'base',
     vlmId: null,
     size: '約 200 MB',
+    needGB: 0,
     desc: '只用 SigLIP 零樣本比對。辨識食物種類與容器，速度最快，任何有 WebGL/WASM 的裝置都能跑。',
   },
   {
@@ -20,6 +28,7 @@ export const ENGINES = [
     badge: 'rec',
     vlmId: 'onnx-community/FastVLM-0.5B-ONNX',
     size: '約 0.6 GB',
+    needGB: 4,
     desc: '加上 Apple FastVLM 0.5B。能讀出照片裡的菜名與擺盤細節，修正基礎引擎抓錯的品項。建議從這一檔開始。',
   },
   {
@@ -28,7 +37,8 @@ export const ENGINES = [
     badge: 'gpu',
     vlmId: 'onnx-community/Qwen3-VL-2B-Instruct-ONNX',
     size: '約 1.8 GB',
-    desc: 'Qwen3-VL 2B，目前瀏覽器內可跑的最強視覺模型之一，對混合餐點與中式菜色辨識最準。需要 WebGPU 與約 3 GB 顯存。',
+    needGB: 8,
+    desc: 'Qwen3-VL 2B，瀏覽器內可跑的最強視覺模型之一，中式菜色最準。需要 WebGPU 與約 3 GB 顯存 — 手機上幾乎必定因記憶體不足而讓分頁被回收，建議只在桌機使用。',
   },
 ];
 
