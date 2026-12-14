@@ -46,25 +46,98 @@ export const FILLS = [
 /** Categories that should never be read as "a bowl filled with" something. */
 const LIQUID_CATS = new Set(['drink', 'soup']);
 
-let _foods = null;
+/** Display names for the `cat` field, used to group every food picker. */
+export const CATEGORIES = [
+  { id: 'custom',  zh: '我的品項' },
+  { id: 'staple',  zh: '主食' },
+  { id: 'protein', zh: '蛋白質' },
+  { id: 'dish',    zh: '餐點' },
+  { id: 'veg',     zh: '蔬菜' },
+  { id: 'fruit',   zh: '水果' },
+  { id: 'soup',    zh: '湯品' },
+  { id: 'drink',   zh: '飲料' },
+  { id: 'dairy',   zh: '乳製品' },
+  { id: 'snack',   zh: '點心零食' },
+  { id: 'sauce',   zh: '醬料與油脂' },
+];
+export const catName = (id) => CATEGORIES.find((c) => c.id === id)?.zh || '其他';
+
+let _base = null;    // rows from data/foods.json
+let _custom = [];    // rows the user created, persisted in IndexedDB
 let _byId = null;
 
+function reindex() {
+  _byId = new Map([..._base, ..._custom].map((f) => [f.id, f]));
+}
+
 export async function loadFoods(base = './data/foods.json') {
-  if (_foods) return _foods;
+  if (_base) return _base;
   const res = await fetch(base, { cache: 'force-cache' });
   if (!res.ok) throw new Error(`無法載入食物資料庫 (${res.status})`);
   const json = await res.json();
-  _foods = json.foods;
-  _byId = new Map(_foods.map((f) => [f.id, f]));
-  return _foods;
+  _base = json.foods;
+  reindex();
+  return _base;
 }
 
-export const foods = () => _foods || [];
+/** Every food the pickers should offer: the shipped table plus the user's own. */
+export const foods = () => (_base ? [..._custom, ..._base] : []);
+
+/**
+ * Only the shipped rows, in file order. The zero-shot prompt list is built from
+ * these, so anything that maps a model score back to a food MUST index into
+ * this and not into foods() -- custom rows are prepended there and would shift
+ * every index by the number of foods the user has added.
+ */
+export const baseFoods = () => _base || [];
+
 export const getFood = (id) => (_byId ? _byId.get(id) : undefined);
 
-/** Zero-shot prompts, one per food, in the order of foods(). */
+export function setCustomFoods(list) {
+  _custom = Array.isArray(list) ? list : [];
+  if (_base) reindex();
+  return _custom;
+}
+export const customFoods = () => _custom;
+
+/**
+ * Build a food row from what a human can actually be asked for: a name and a
+ * calorie figure, either per 100 g or for one whole serving.
+ * Macros are optional -- left blank they are stored as 0 and the row is flagged,
+ * so the macro charts can say "unknown" rather than quietly counting it as zero
+ * protein, zero carbs, zero fat.
+ */
+export function makeCustomFood({ name, kcal, basis = 'per100', serveGrams = 300, p, c, f, cat = 'dish' }) {
+  const label = String(name || '').trim();
+  if (!label) throw new Error('請輸入品項名稱');
+  const n = Number(kcal);
+  if (!Number.isFinite(n) || n < 0) throw new Error('請輸入有效的熱量');
+
+  const serve = Math.max(1, Math.round(Number(serveGrams) || 300));
+  const per100 = basis === 'serving' ? (n / serve) * 100 : n;
+  const hasMacros = [p, c, f].some((x) => x !== '' && x != null && Number.isFinite(Number(x)));
+  const scale = basis === 'serving' ? 100 / serve : 1;
+
+  return {
+    id: `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    zh: label,
+    en: label,
+    kcal: Math.round(per100 * 10) / 10,
+    p: +((Number(p) || 0) * scale).toFixed(1),
+    c: +((Number(c) || 0) * scale).toFixed(1),
+    f: +((Number(f) || 0) * scale).toFixed(1),
+    serve: basis === 'serving' ? serve : 200,
+    dens: 0.8,
+    cat: cat === 'custom' ? 'dish' : cat,
+    shape: 'bulk',
+    custom: true,
+    macrosUnknown: !hasMacros,
+  };
+}
+
+/** Zero-shot prompts, one per shipped food, in baseFoods() order. */
 export function foodPrompts() {
-  return foods().map((f) => `a close up photo of ${f.en}`);
+  return baseFoods().map((f) => `a close up photo of ${f.en}`);
 }
 
 export function containerPrompts() {

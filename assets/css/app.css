@@ -216,15 +216,28 @@ input,select,textarea{font-family:inherit;font-size:1rem;color:inherit}
 
 /* ---------- forms ---------- */
 .input,select.input,textarea.input{
-  width:100%;padding:11px 13px;border-radius:var(--r-sm);
+  width:100%;max-width:100%;min-width:0;
+  padding:11px 13px;border-radius:var(--r-sm);
   background:var(--surface-2);border:1px solid var(--stroke);color:var(--text);
   outline:none;transition:.18s var(--ease);
 }
+/* iOS sizes date/time inputs to their content and ignores width:100% unless the
+   native appearance is switched off, so they overflow their grid column and sit
+   on top of the field next to them. */
+input[type="time"].input,input[type="date"].input,input[type="datetime-local"].input{
+  -webkit-appearance:none;appearance:none;min-height:46px;
+}
 .input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}
-.field{display:flex;flex-direction:column;gap:6px}
+.field{display:flex;flex-direction:column;gap:6px;min-width:0}
 .field>label{font-size:.78rem;color:var(--text-dim);font-weight:500}
 .form-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.form-grid>*{min-width:0}
 .form-grid .span2{grid-column:1/-1}
+/* Paired fields are too tight to share a row on a phone. */
+@media (max-width:440px){
+  .sheet .form-grid{grid-template-columns:1fr}
+  .sheet .form-grid .span2{grid-column:auto}
+}
 .toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .toolbar .input{flex:1;min-width:180px}
 .seg{display:inline-flex;padding:3px;gap:2px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--stroke)}
@@ -354,6 +367,47 @@ input[type=range]{flex:1;accent-color:var(--accent);height:24px}
 .rank{display:flex;flex-direction:column;gap:10px}
 .rank-row{display:grid;grid-template-columns:1.4fr 3fr auto;gap:10px;align-items:center;font-size:.84rem}
 .rank-row .bar{height:8px}
+
+/* ---------- food picker ---------- */
+/* Deliberately not a <select size=n>. On iOS and Android a sized select is
+   replaced by a native wheel or full-screen dialog which ignores option[hidden],
+   so typing in a search box filtered nothing on a phone, and there is no way to
+   show category headings inside it either. */
+.picker{
+  max-height:44vh;overflow-y:auto;-webkit-overflow-scrolling:touch;
+  border:1px solid var(--stroke);border-radius:var(--r-md);background:var(--surface-2);
+}
+.picker-group-label{
+  position:sticky;top:0;z-index:1;
+  padding:7px 13px;font-size:.72rem;font-weight:700;letter-spacing:.06em;
+  color:var(--text-dim);background:var(--bg-2);border-bottom:1px solid var(--stroke);
+}
+.picker-item{
+  display:flex;align-items:baseline;gap:10px;width:100%;text-align:left;
+  padding:11px 13px;border-bottom:1px solid var(--stroke);
+}
+.picker-item:last-child{border-bottom:0}
+.picker-item:hover{background:var(--surface)}
+.picker-item.is-sel{background:color-mix(in srgb,var(--accent) 12%,transparent);box-shadow:inset 3px 0 0 var(--accent)}
+.picker-item b{font-weight:600;font-size:.92rem;flex:1;min-width:0}
+.picker-item small{color:var(--text-faint);font-size:.74rem;font-family:var(--mono);white-space:nowrap}
+.picker-item .tag-mine{
+  font-size:.62rem;padding:1px 6px;border-radius:var(--r-pill);
+  background:color-mix(in srgb,var(--accent-3) 22%,transparent);color:var(--accent-3);
+}
+.picker-empty{padding:26px 16px;text-align:center;color:var(--text-faint);font-size:.84rem}
+.picked-bar{
+  display:flex;align-items:center;gap:10px;padding:11px 13px;border-radius:var(--r-sm);
+  background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 14%,transparent),color-mix(in srgb,var(--accent-2) 10%,transparent));
+  border:1px solid color-mix(in srgb,var(--accent) 30%,transparent);
+}
+.picked-bar b{flex:1;min-width:0;font-size:.92rem}
+.picked-bar span{font-family:var(--mono);font-size:.82rem;font-weight:700}
+details.custom-food{border:1px dashed var(--stroke-strong);border-radius:var(--r-md);padding:12px 14px}
+details.custom-food>summary{cursor:pointer;font-size:.86rem;font-weight:600;color:var(--accent);list-style:none}
+details.custom-food>summary::-webkit-details-marker{display:none}
+details.custom-food>summary::before{content:'＋ ';font-weight:900}
+details.custom-food[open]>summary{margin-bottom:12px}
 
 /* ---------- sheet ---------- */
 .sheet-root{position:fixed;inset:0;z-index:90;display:flex;align-items:flex-end;justify-content:center}

@@ -51,6 +51,7 @@ const S = {
 async function loadState() {
   S.profile = { ...N.DEFAULT_PROFILE, ...(await db.getKV('profile', {})) };
   S.engineId = await db.getKV('engineId', 'none');
+  N.setCustomFoods(await db.getKV('customFoods', []));
   const theme = await db.getKV('theme', 'dark');
   document.body.dataset.theme = theme;
   await refreshEntries();
@@ -379,9 +380,13 @@ function itemBlockHTML(it, idx) {
     <div class="field">
       <label>品項（辨識錯了就改這裡）</label>
       <select class="input" data-food="${idx}">
-        ${(it.alternatives || []).map((a) => `<option value="${a.food.id}" ${a.food.id === it.food.id ? 'selected' : ''}>${esc(a.food.zh)} — ${(a.score * 100).toFixed(0)}%</option>`).join('')}
-        <option disabled>──────</option>
-        ${N.foods().map((f) => `<option value="${f.id}" ${f.id === it.food.id ? 'selected' : ''}>${esc(f.zh)}</option>`).join('')}
+        <optgroup label="辨識候選">
+          ${(it.alternatives || []).map((a) => `<option value="${a.food.id}" ${a.food.id === it.food.id ? 'selected' : ''}>${esc(a.food.zh)} — ${(a.score * 100).toFixed(0)}%</option>`).join('')}
+        </optgroup>
+        ${N.CATEGORIES.map((cg) => {
+    const rows = N.foods().filter((f) => (f.custom ? 'custom' : f.cat) === cg.id);
+    return rows.length ? `<optgroup label="${esc(cg.zh)}">${rows.map((f) => `<option value="${f.id}" ${f.id === it.food.id ? 'selected' : ''}>${esc(f.zh)}</option>`).join('')}</optgroup>` : '';
+  }).join('')}
       </select>
     </div>
     <div class="form-grid">
@@ -506,25 +511,34 @@ function paintTotals(b) {
 }
 
 function addItemSheet(b) {
-  const opts = N.foods().map((f) => `<option value="${f.id}">${esc(f.zh)} · ${f.kcal} kcal/100g</option>`).join('');
   openSheet('再加一項', `
-    <div class="field"><label>搜尋品項</label><input class="input" id="ai-q" placeholder="輸入關鍵字，例如 雞胸"></div>
-    <div class="field"><label>選擇</label><select class="input" id="ai-food" size="8">${opts}</select></div>
-    <button class="btn btn-primary" id="ai-ok">加入</button>`, (root) => {
-    const sel = $('#ai-food', root);
-    $('#ai-q', root).addEventListener('input', (e) => {
-      const q = e.target.value.trim().toLowerCase();
-      [...sel.options].forEach((o) => { o.hidden = q ? !o.textContent.toLowerCase().includes(q) : false; });
-      const first = [...sel.options].find((o) => !o.hidden);
-      if (first) first.selected = true;
+    ${pickerHTML('ai')}
+    <div class="picked-bar" id="ai-picked"><b>尚未選擇品項</b></div>
+    ${customFoodHTML('ai')}
+    <button class="btn btn-primary btn-lg" id="ai-ok" disabled>加入</button>`, () => {
+    const okBtn = $('#ai-ok');
+    const paint = () => {
+      const food = picker.selected();
+      $('#ai-picked').innerHTML = food
+        ? `<b>${esc(food.zh)}</b><span>${food.kcal} kcal/100g</span>`
+        : '<b>尚未選擇品項</b>';
+      okBtn.disabled = !food;
+    };
+    const picker = mountPicker('ai', { onPick: paint });
+    mountCustomFood('ai', (food) => {
+      $('#ai-cf').open = false;
+      $('#ai-q').value = '';
+      picker.render();
+      picker.select(food.id);
     });
-    $('#ai-ok', root).addEventListener('click', () => {
-      const food = N.getFood(sel.value);
+    okBtn.addEventListener('click', () => {
+      const food = picker.selected();
       if (!food) return;
       S.scan.items.push({ food, score: 1, portion: N.defaultPortion(food), alternatives: [{ food, score: 1 }] });
       closeSheet();
       renderResults(b);
     });
+    paint();
   });
 }
 
@@ -610,49 +624,209 @@ async function downscale(file, maxEdge) {
   return c.convertToBlob({ type: 'image/jpeg', quality: 0.88 });
 }
 
+/* ------------------------- shared food picker -------------------------- */
+
+/**
+ * Searchable, category-grouped food list.
+ *
+ * Rendered as real buttons rather than a <select size=n>: on iOS and Android a
+ * sized select becomes a native wheel / full-screen dialog that ignores
+ * option[hidden], so the old search box filtered nothing on a phone, and a
+ * native select cannot show category headings at all.
+ *
+ * @returns {string} markup; call mountPicker() on the container afterwards.
+ */
+function pickerHTML(domId) {
+  return `
+    <div class="field">
+      <label>搜尋品項</label>
+      <input class="input" type="search" id="${domId}-q" placeholder="輸入名稱，例如 雞胸、滷肉飯" autocomplete="off">
+    </div>
+    <div class="picker" id="${domId}-list"></div>`;
+}
+
+/**
+ * @param {string} domId
+ * @param {object} opts { selectedId, onPick(food) }
+ * @returns {{render:(q?:string)=>void, select:(id:string)=>void, selected:()=>object}}
+ */
+function mountPicker(domId, { selectedId = null, onPick = () => {} } = {}) {
+  const q = $(`#${domId}-q`);
+  const list = $(`#${domId}-list`);
+  let sel = selectedId;
+
+  const render = (query = '') => {
+    const needle = query.trim().toLowerCase();
+    const rows = N.foods().filter((f) =>
+      !needle || `${f.zh} ${f.en}`.toLowerCase().includes(needle));
+
+    if (!rows.length) {
+      list.innerHTML = `<div class="picker-empty">找不到「${esc(query)}」。<br>可以用下面的「自己新增品項」建一個。</div>`;
+      return;
+    }
+    // User-created rows carry cat of a real category, so group them separately
+    // by the custom flag rather than by cat.
+    const groups = new Map();
+    for (const f of rows) {
+      const key = f.custom ? 'custom' : f.cat;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(f);
+    }
+    list.innerHTML = N.CATEGORIES
+      .filter((c) => groups.has(c.id))
+      .map((c) => `<div class="picker-group-label">${esc(c.zh)}</div>`
+        + groups.get(c.id).map((f) => `
+          <button type="button" class="picker-item ${f.id === sel ? 'is-sel' : ''}" data-pick="${f.id}">
+            <b>${esc(f.zh)}</b>
+            ${f.custom ? '<span class="tag-mine">自訂</span>' : ''}
+            <small>${f.kcal} kcal/100g</small>
+          </button>`).join('')).join('');
+  };
+
+  const select = (id) => {
+    sel = id;
+    $$('.picker-item', list).forEach((el) => el.classList.toggle('is-sel', el.dataset.pick === id));
+    const food = N.getFood(id);
+    if (food) onPick(food);
+  };
+
+  list.addEventListener('click', (ev) => {
+    const id = ev.target.closest('[data-pick]')?.dataset.pick;
+    if (id) select(id);
+  });
+  q.addEventListener('input', () => {
+    render(q.value);
+    // Auto-select the single obvious match so one tap is enough after a search.
+    const first = $('.picker-item', list);
+    if (q.value.trim() && first) select(first.dataset.pick);
+  });
+
+  render();
+  return { render, select, selected: () => N.getFood(sel) };
+}
+
+/** Collapsible "add your own food" form, shared by both sheets. */
+function customFoodHTML(domId) {
+  return `
+    <details class="custom-food" id="${domId}-cf">
+      <summary>找不到？自己新增品項（會存進你的資料庫，之後都查得到）</summary>
+      <div class="form-grid">
+        <div class="field span2"><label>品項名稱</label><input class="input" id="${domId}-cf-name" placeholder="例如 阿婆魯肉飯"></div>
+        <div class="field"><label>熱量</label><input class="input" type="number" inputmode="decimal" id="${domId}-cf-kcal" placeholder="0"></div>
+        <div class="field"><label>這個熱量是指</label>
+          <select class="input" id="${domId}-cf-basis">
+            <option value="serving">一整份</option>
+            <option value="per100">每 100 公克</option>
+          </select></div>
+        <div class="field" id="${domId}-cf-serve-wrap"><label>一份幾公克</label><input class="input" type="number" inputmode="numeric" id="${domId}-cf-serve" value="300"></div>
+        <div class="field"><label>分類</label>
+          <select class="input" id="${domId}-cf-cat">
+            ${N.CATEGORIES.filter((c) => c.id !== 'custom').map((c) => `<option value="${c.id}"${c.id === 'dish' ? ' selected' : ''}>${esc(c.zh)}</option>`).join('')}
+          </select></div>
+        <div class="field"><label>蛋白質 g（選填）</label><input class="input" type="number" inputmode="decimal" id="${domId}-cf-p" placeholder="不填"></div>
+        <div class="field"><label>碳水 g（選填）</label><input class="input" type="number" inputmode="decimal" id="${domId}-cf-c" placeholder="不填"></div>
+        <div class="field"><label>脂肪 g（選填）</label><input class="input" type="number" inputmode="decimal" id="${domId}-cf-f" placeholder="不填"></div>
+      </div>
+      <p class="hint">三大營養素留白不會亂猜，該品項在營養素統計裡會標示為未填。</p>
+      <button class="btn btn-primary btn-sm" id="${domId}-cf-save" style="margin-top:10px">新增並選用</button>
+    </details>`;
+}
+
+function mountCustomFood(domId, onCreated) {
+  const basis = $(`#${domId}-cf-basis`);
+  const serveWrap = $(`#${domId}-cf-serve-wrap`);
+  const syncBasis = () => { serveWrap.hidden = basis.value !== 'serving'; };
+  basis.addEventListener('change', syncBasis);
+  syncBasis();
+
+  $(`#${domId}-cf-save`).addEventListener('click', async () => {
+    try {
+      const food = N.makeCustomFood({
+        name: $(`#${domId}-cf-name`).value,
+        kcal: $(`#${domId}-cf-kcal`).value,
+        basis: basis.value,
+        serveGrams: $(`#${domId}-cf-serve`).value,
+        cat: $(`#${domId}-cf-cat`).value,
+        p: $(`#${domId}-cf-p`).value,
+        c: $(`#${domId}-cf-c`).value,
+        f: $(`#${domId}-cf-f`).value,
+      });
+      const list = [food, ...N.customFoods()];
+      N.setCustomFoods(list);
+      await db.setKV('customFoods', list);
+      toast(`已新增「${food.zh}」到你的資料庫`, 'ok');
+      onCreated(food);
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+  });
+}
+
 /* -------------------------- manual entry sheets ------------------------- */
 
 function manualMealSheet() {
   openSheet('手動加餐', `
-    <div class="field"><label>搜尋品項</label><input class="input" id="mm-q" placeholder="例如 滷肉飯"></div>
-    <div class="field"><label>品項</label><select class="input" id="mm-food" size="7">${N.foods().map((f) => `<option value="${f.id}">${esc(f.zh)} · ${f.kcal} kcal/100g</option>`).join('')}</select></div>
-    <div class="slider-row"><label>重量</label><input type="range" id="mm-g" min="10" max="1200" step="5" value="200"><span class="gram-out" id="mm-gout">200 g</span></div>
+    ${pickerHTML('mm')}
+    <div class="picked-bar" id="mm-picked"><b>尚未選擇品項</b></div>
+    <div class="slider-row">
+      <label>重量</label>
+      <input type="range" id="mm-g" min="10" max="1200" step="5" value="200">
+      <input class="input gram-input" type="number" inputmode="numeric" id="mm-gnum" value="200" style="width:5.5em;flex:none;text-align:right">
+    </div>
     <div class="form-grid">
       <div class="field"><label>時間</label><input class="input" type="time" id="mm-time" value="${new Date().toTimeString().slice(0, 5)}"></div>
-      <div class="field"><label>花費（選填）</label><input class="input" type="number" id="mm-amount" placeholder="0"></div>
+      <div class="field"><label>花費（選填）</label><input class="input" type="number" inputmode="decimal" id="mm-amount" placeholder="0"></div>
     </div>
-    <p class="hint" id="mm-out" style="margin:0"></p>
-    <button class="btn btn-primary btn-lg" id="mm-ok">加入</button>`, (root) => {
-    const sel = $('#mm-food', root), g = $('#mm-g', root), out = $('#mm-out', root);
+    ${customFoodHTML('mm')}
+    <button class="btn btn-primary btn-lg" id="mm-ok" disabled>加入</button>`, () => {
+    const g = $('#mm-g'), gnum = $('#mm-gnum'), okBtn = $('#mm-ok');
+
     const paint = () => {
-      const food = N.getFood(sel.value);
-      if (!food) return;
-      const mac = N.macrosFor(food, Number(g.value));
-      $('#mm-gout', root).textContent = `${g.value} g`;
-      out.innerHTML = `<b>${mac.kcal} kcal</b> · 蛋白 ${mac.p}g · 碳水 ${mac.c}g · 脂肪 ${mac.f}g`;
-    };
-    $('#mm-q', root).addEventListener('input', (e) => {
-      const q = e.target.value.trim().toLowerCase();
-      [...sel.options].forEach((o) => { o.hidden = q ? !o.textContent.toLowerCase().includes(q) : false; });
-      const first = [...sel.options].find((o) => !o.hidden);
-      if (first) { first.selected = true; paint(); }
-    });
-    sel.addEventListener('change', () => { g.value = N.getFood(sel.value)?.serve || 200; paint(); });
-    g.addEventListener('input', paint);
-    sel.selectedIndex = 0; g.value = N.getFood(sel.value)?.serve || 200; paint();
-    $('#mm-ok', root).addEventListener('click', async () => {
-      const food = N.getFood(sel.value);
+      const food = picker.selected();
+      if (!food) { $('#mm-picked').innerHTML = '<b>尚未選擇品項</b>'; okBtn.disabled = true; return; }
       const grams = Number(g.value);
       const mac = N.macrosFor(food, grams);
-      const [h, mi] = $('#mm-time', root).value.split(':').map(Number);
+      $('#mm-picked').innerHTML = `<b>${esc(food.zh)}</b><span>${mac.kcal} kcal</span>`
+        + `<span class="muted" style="font-family:var(--mono)">${food.macrosUnknown ? '營養素未填' : `P${mac.p} C${mac.c} F${mac.f}`}</span>`;
+      okBtn.disabled = false;
+    };
+
+    const picker = mountPicker('mm', {
+      onPick: (food) => { g.value = food.serve || 200; gnum.value = g.value; paint(); },
+    });
+
+    g.addEventListener('input', () => { gnum.value = g.value; paint(); });
+    gnum.addEventListener('input', () => {
+      const v = Math.min(5000, Math.max(1, Number(gnum.value) || 0));
+      g.value = Math.min(1200, v);
+      paint();
+    });
+
+    mountCustomFood('mm', (food) => {
+      $('#mm-cf').open = false;
+      $('#mm-q').value = '';
+      picker.render();
+      picker.select(food.id);
+      $('#mm-picked').scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+
+    okBtn.addEventListener('click', async () => {
+      const food = picker.selected();
+      if (!food) return;
+      const grams = Math.max(1, Number(gnum.value) || Number(g.value));
+      const mac = N.macrosFor(food, grams);
+      const [h, mi] = $('#mm-time').value.split(':').map(Number);
       const ts = new Date(); ts.setHours(h || 0, mi || 0, 0, 0);
       await db.putEntry({
         id: db.uid(), type: 'meal', ts: ts.getTime(), title: food.zh,
-        items: [{ foodId: food.id, name: food.zh, grams, ...mac }], ...mac,
-        amount: Number($('#mm-amount', root).value) || 0, cat: 'meal', note: '', source: 'manual',
+        items: [{ foodId: food.id, name: food.zh, grams, ...mac, macrosUnknown: !!food.macrosUnknown }],
+        ...mac,
+        amount: Number($('#mm-amount').value) || 0, cat: 'meal', note: '', source: 'manual',
       });
       await refreshEntries(); closeSheet(); toast('已加入', 'ok'); go(S.route);
     });
+
+    paint();
   });
 }
 
@@ -803,6 +977,31 @@ RENDERERS.settings = (b, root) => {
 
   renderEngineGrid(b.engineGrid);
   paintEngineCard(b);
+
+  const paintCustom = () => {
+    const list = N.customFoods();
+    b.customCount.textContent = list.length ? `${list.length} 項` : '';
+    b.customList.innerHTML = list.length ? list.map((f) => `
+      <div class="entry">
+        <div class="entry-thumb">✎</div>
+        <div class="entry-main"><b>${esc(f.zh)}</b><small>${N.catName(f.cat)}${f.macrosUnknown ? ' · 營養素未填' : ` · P${f.p} C${f.c} F${f.f}`}</small></div>
+        <div class="entry-right"><b>${f.kcal}</b><small>kcal/100g</small></div>
+        <button class="icon-btn entry-del" data-del-food="${f.id}" aria-label="刪除">✕</button>
+      </div>`).join('') : emptyBox('還沒有自訂品項，在「手動加餐」裡可以新增', '✎');
+  };
+  paintCustom();
+
+  b.customList.addEventListener('click', async (ev) => {
+    const id = ev.target.closest('[data-del-food]')?.dataset.delFood;
+    if (!id) return;
+    const food = N.getFood(id);
+    if (!confirm(`刪除自訂品項「${food?.zh || id}」？已經記錄過的餐點不會受影響。`)) return;
+    const next = N.customFoods().filter((f) => f.id !== id);
+    N.setCustomFoods(next);
+    await db.setKV('customFoods', next);
+    paintCustom();
+    toast('已刪除', 'ok');
+  });
 
   db.countEntries().then(async (n) => {
     const u = await db.usage();
