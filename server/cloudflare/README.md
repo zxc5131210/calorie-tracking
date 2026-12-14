@@ -19,25 +19,52 @@ bedrock:InvokeModel     explicitDeny（org SCP p-1r57q7rf）
 
 需要兩樣東西：一個 Cloudflare 帳號（免費方案就夠），以及一把模型 API key。
 
+### 1. 登入 — 一定要用 `@latest` 和 `--device`
+
 ```bash
 cd server/cloudflare
-
-# 1. 登入（會開瀏覽器）
-npx wrangler login
-
-# 2. 設三個 secret（不會進 git，wrangler 存在 Cloudflare 那邊）
-#    APP_TOKEN 自己產一個長亂數：
-python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
-npx wrangler secret put APP_TOKEN
-
-npx wrangler secret put GEMINI_API_KEY        # 或 ANTHROPIC_API_KEY
-# 兩個都設的話會優先用 Anthropic；要強制指定就在 wrangler.toml 設 PROVIDER
-
-# 3. 部署
-npx wrangler deploy
+npx wrangler@latest login --device
 ```
 
-部署完會印出網址，像 `https://kcal-vision-proxy.<你的子網域>.workers.dev`。把它和 `APP_TOKEN` 貼進 app 的**設定 → 雲端辨識**，按「儲存並測試」。
+它會印出一組代碼和一個網址，你在**任何裝置**的瀏覽器開那個網址、輸入代碼即可。
+
+兩個細節都是必要的，少一個就會失敗：
+
+- **`--device`** 走 OAuth 2.0 Device Authorization Grant（RFC 8628）。預設流程會起一個 `localhost:8976` 的回呼伺服器並呼叫 `xdg-open` —— 在無桌面的容器裡 `xdg-open` 不存在，而且就算你在筆電開那個網址，回呼也是打到**容器的** localhost，你的瀏覽器碰不到。
+- **`@latest`** 因為 `--device` 是較新版才有的。`npx wrangler` 可能從快取拿到舊版（實測拿到 4.86.0，那個版本只有 `--browser` / `--callback-host` / `--callback-port`，沒有 `--device`）。
+
+### 2. 設 secret
+
+```bash
+# 自己產一個長亂數當 APP_TOKEN
+python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
+npx wrangler@latest secret put APP_TOKEN
+
+npx wrangler@latest secret put GEMINI_API_KEY        # 或 ANTHROPIC_API_KEY
+# 兩個都設的話會優先用 Anthropic；要強制指定就在 wrangler.toml 設 PROVIDER
+```
+
+secret 不會進 git，wrangler 存在 Cloudflare 那邊。
+
+### 3. 部署
+
+```bash
+npx wrangler@latest deploy
+```
+
+印出的網址像 `https://kcal-vision-proxy.<你的子網域>.workers.dev`。把它和 `APP_TOKEN` 貼進 app 的**設定 → 雲端辨識**，按「儲存並測試」。
+
+### 不想用互動登入（CI 或純腳本）
+
+改用 API token，完全不經過 OAuth：
+
+```bash
+export CLOUDFLARE_API_TOKEN=...     # dashboard → My Profile → API Tokens
+export CLOUDFLARE_ACCOUNT_ID=...    # dashboard 側欄
+npx wrangler@latest deploy
+```
+
+建 token 時用 **Edit Cloudflare Workers** 範本。這條路任何 wrangler 版本都可以。
 
 ### 供應商選哪個
 
