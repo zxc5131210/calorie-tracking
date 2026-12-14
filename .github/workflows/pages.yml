@@ -17,11 +17,32 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    env:
+      # This repository's objects are SHA-256, not SHA-1 (every ref is 64 hex
+      # chars). actions/checkout runs `git init` with the runner's default
+      # format, which is SHA-1, and a SHA-1 client can never fetch from a
+      # SHA-256 remote:
+      #     fetch by SHA -> fatal: couldn't find remote ref <64-hex>
+      #     fetch by ref -> fatal: mismatched algorithms: client sha1; server sha256
+      # checkout exposes no input for the object format, so set it through git's
+      # own environment variable. Do NOT replace this with `git config --global
+      # init.defaultObjectFormat`: checkout temporarily overrides HOME before it
+      # touches global config, so a global setting is not seen by its `git init`.
+      GIT_DEFAULT_HASH: sha256
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Confirm the checkout actually produced the tree
+        run: |
+          set -euo pipefail
+          echo "object format: $(git rev-parse --show-object-format)"
+          echo "HEAD         : $(git log --format='%H %s' -1)"
+          test -f index.html
+          test -f data/foods.json
+          test -d assets/js
 
       - name: Sanity check — every JS module parses
         run: |
