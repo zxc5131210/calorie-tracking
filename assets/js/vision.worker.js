@@ -200,7 +200,13 @@ async function init({ vlmId, req }) {
   let stepNo = 0;
 
   if (!zeroShot) {
-    const dtype = device === 'webgpu' ? 'fp16' : 'q8';
+    // q8 on BOTH paths, deliberately. The WebGPU path used to ask for fp16,
+    // which for this model is model_fp16.onnx at 388 MB -- nearly double what
+    // the UI claimed and enough resident memory to get a phone's tab reclaimed
+    // mid-load. model_quantized.onnx (q8) is 201 MB, which is what the UI says.
+    // Using the same file for both devices also means switching device does not
+    // trigger a second download.
+    const dtype = 'q8';
     tracker.beginStep('base', {
       index: ++stepNo, count: steps, label: '基礎辨識模型',
       expectedBytes: await expectedBytes('zero-shot-image-classification', BASE_MODEL, dtype),
@@ -334,6 +340,27 @@ async function selftest() {
     await caches.delete('kcal-selftest');
   } catch (e) { cacheErr = String(e?.message || e); }
   steps.push({ name: '模型快取 (Cache Storage)', detail: cacheOk ? '可寫入' : cacheErr || '不可用', ok: cacheOk });
+
+  // 5. What the base model load will actually ask for. Reported because this is
+  //    where the earlier mismatch hid: the UI said 200 MB while the WebGPU path
+  //    was fetching a 388 MB fp16 file.
+  if (lib) {
+    const dtype = 'q8';
+    let bytes = 0;
+    try {
+      if (lib.ModelRegistry) {
+        const files = await lib.ModelRegistry.get_pipeline_files('zero-shot-image-classification', BASE_MODEL, { dtype });
+        const metas = await Promise.all(files.map((f) => lib.ModelRegistry.get_file_metadata(BASE_MODEL, f).catch(() => null)));
+        bytes = metas.reduce((t, m) => t + (m?.size || 0), 0);
+      }
+    } catch { /* informational only */ }
+    steps.push({
+      name: '基礎模型下載量',
+      detail: `dtype ${dtype}${bytes ? ` · ${(bytes / 1048576).toFixed(0)} MB` : '（無法取得，需要 ModelRegistry）'}`
+        + ` · 執行於 ${gpu.ok ? 'WebGPU' : '單執行緒 WASM'}`,
+      ok: true, soft: true,
+    });
+  }
 
   post({ type: 'selftest', steps, libOk: !!lib });
 }

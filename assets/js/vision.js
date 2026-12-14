@@ -18,7 +18,7 @@ export const ENGINES = [
     name: '基礎',
     badge: 'base',
     vlmId: null,
-    size: '約 200 MB',
+    size: '201 MB',
     needGB: 0,
     desc: '只用 SigLIP 零樣本比對。辨識食物種類與容器，速度最快，任何有 WebGL/WASM 的裝置都能跑。',
   },
@@ -27,7 +27,7 @@ export const ENGINES = [
     name: '均衡',
     badge: 'rec',
     vlmId: 'onnx-community/FastVLM-0.5B-ONNX',
-    size: '約 0.6 GB',
+    size: '201 MB + 約 0.4 GB',
     needGB: 4,
     desc: '加上 Apple FastVLM 0.5B。能讀出照片裡的菜名與擺盤細節，修正基礎引擎抓錯的品項。建議從這一檔開始。',
   },
@@ -36,7 +36,7 @@ export const ENGINES = [
     name: '最佳',
     badge: 'gpu',
     vlmId: 'onnx-community/Qwen3-VL-2B-Instruct-ONNX',
-    size: '約 1.8 GB',
+    size: '201 MB + 約 1.6 GB',
     needGB: 8,
     desc: 'Qwen3-VL 2B，瀏覽器內可跑的最強視覺模型之一，中式菜色最準。需要 WebGPU 與約 3 GB 顯存 — 手機上幾乎必定因記憶體不足而讓分頁被回收，建議只在桌機使用。',
   },
@@ -96,8 +96,14 @@ function ensureWorker() {
  * engine already loaded stays usable and `ready` stays true, so photos can still
  * be analysed while a bigger model downloads behind it. The worker only swaps
  * the pipeline over once the replacement has finished loading.
+ *
+ * A stall watchdog guards the case that has no error of its own: if the worker
+ * is killed (out of memory while the runtime allocates the model), the page
+ * survives, no event ever arrives, and this promise would hang forever -- which
+ * reads to the user as "the model just will not load", with nothing on screen
+ * to explain it.
  */
-export function initEngine(engineId) {
+export function initEngine(engineId, { stallMs = 90000 } = {}) {
   const eng = ENGINES.find((e) => e.id === engineId) || ENGINES[0];
   const req = ++state.req;
   state.engineId = eng.id;
@@ -107,11 +113,28 @@ export function initEngine(engineId) {
   emit({ type: 'loading', engine: eng, req });
   const w = ensureWorker();
   return new Promise((resolve, reject) => {
+    let timer = null;
+    const finish = (fn, arg) => { clearTimeout(timer); off(); fn(arg); };
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (req !== state.req) return;        // superseded; not our problem
+        state.loading = false;
+        state.pendingEngineId = null;
+        const msg = `載入「${eng.name}」停滯超過 ${Math.round(stallMs / 1000)} 秒沒有任何進展。`
+          + '常見原因是記憶體不足，瀏覽器把背景的推論執行緒回收了（這種情況不會有錯誤訊息）。'
+          + '請改用更小的檔位，或關掉其他分頁後再試。';
+        emit({ type: 'error', req, message: msg, stalled: true });
+        finish(reject, new Error(msg));
+      }, stallMs);
+    };
     const off = onVision((m) => {
       if (m.req != null && m.req !== req) return;
-      if (m.type === 'ready') { off(); resolve(m); }
-      else if (m.type === 'error') { off(); reject(new Error(m.message)); }
+      if (m.type === 'progress' || m.type === 'loading') { arm(); return; }
+      if (m.type === 'ready') finish(resolve, m);
+      else if (m.type === 'error') finish(reject, new Error(m.message));
     });
+    arm();
     w.postMessage({ type: 'init', vlmId: eng.vlmId || 'none', req });
   });
 }
