@@ -52,16 +52,28 @@ npx wrangler@latest login --device
 
 ### 2. 設 secret
 
-```bash
-# 自己產一個長亂數當 APP_TOKEN
-python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
-npx wrangler@latest secret put APP_TOKEN
+`secret put` 後面接的是**名稱**，值是在互動提示字元裡輸入的。`APP_TOKEN` 和
+`GEMINI_API_KEY` 是 worker.js 讀的變數名（`env.APP_TOKEN`、`env.GEMINI_API_KEY`），
+**要照字面打，不要替換成實際的值**：
 
-npx wrangler@latest secret put GEMINI_API_KEY        # 或 ANTHROPIC_API_KEY
-# 兩個都設的話會優先用 Anthropic；要強制指定就在 wrangler.toml 設 PROVIDER
+```bash
+# 先產一個長亂數，等一下貼到提示字元裡
+python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
+
+npx wrangler@latest secret put APP_TOKEN
+# ? Enter a secret value: ›   ← 剛才那串貼這裡
+
+npx wrangler@latest secret put GEMINI_API_KEY     # 或 ANTHROPIC_API_KEY
+# ? Enter a secret value: ›   ← 供應商的 API key 貼這裡
 ```
 
-secret 不會進 git，wrangler 存在 Cloudflare 那邊。
+把 token 當成名稱傳進去（`secret put <那串亂數>`）會建出一個名字是亂數的 secret，
+而 `APP_TOKEN` 仍然不存在 —— Worker 會對每個請求回 401。用 `secret list` 可以看
+實際建了什麼，`secret delete <名稱>` 清掉建錯的。
+
+兩個都設的話會優先用 Anthropic；要強制指定就在 `wrangler.toml` 設 `PROVIDER`。
+
+secret 不會進 git，wrangler 存在 Cloudflare 那邊，**設好不需要重新 deploy**，立即生效。
 
 ### 3. 部署
 
