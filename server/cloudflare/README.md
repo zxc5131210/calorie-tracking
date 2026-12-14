@@ -130,10 +130,20 @@ npx wrangler@latest deploy
 
 ### 供應商選哪個
 
-| | 模型預設 | 成本 |
+| | 模型 | 成本 |
 |---|---|---|
-| **Gemini** | `gemini-2.5-flash` | 有免費額度，個人用量通常不用付費 |
-| **Anthropic** | `claude-sonnet-4-5` | 需要付費額度，辨識品質較好 |
+| **Gemini** | 自動挑最新的 flash | 有免費額度，個人用量通常不用付費 |
+| **Anthropic** | 自動挑最新的 sonnet | 需要付費額度，辨識品質較好 |
+
+**模型 id 不寫死。** Worker 會用它手上的 key 去問供應商現在有哪些模型（Anthropic 的
+`/v1/models`、Gemini 的 `/v1beta/models`），挑偏好家族裡最新的一個，並在 isolate 記憶體裡
+快取 —— 每次冷啟動只多一個請求。
+
+原因是寫死會腐壞：`claude-sonnet-4-5` 在 2026-11-30 退役，金鑰明明正常，所有請求卻開始回
+「model was not found」。供應商是唯一知道自己現在供應什麼的權威，而且問它不用錢。
+
+若呼叫回來的錯誤訊息包含 retired / not found 這類字樣，Worker 會清掉快取、重新探索並**重試
+一次** —— 部署期間發生的退役因此能自我修復。要強制指定就在 `wrangler.toml` 設 `MODEL`。
 
 兩者的 adapter 都只有二十幾行，prompt、驗證與回應格式是共用的 —— **換供應商不會改變前端看到的東西**。
 
