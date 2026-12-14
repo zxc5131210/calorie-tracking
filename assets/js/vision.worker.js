@@ -42,8 +42,9 @@ let device = 'wasm';
  * started, so a superseded download can never touch shared state.
  */
 let gen = 0;
-let currentReq = null;   // echoed back on every event so the main thread can
-                         // discard anything from a load it has moved on from
+let currentReq = null;     // echoed back on every event so the main thread can
+                           // discard anything from a load it has moved on from
+let hostChecked = false;   // weight host reachability is probed once per worker
 
 const BASE_MODEL = 'Xenova/siglip-base-patch16-224';
 
@@ -176,6 +177,24 @@ async function init({ vlmId, req }) {
   if ('useWasmCache' in T.env) T.env.useWasmCache = true;
   if (T.env.backends?.onnx?.wasm) T.env.backends.onnx.wasm.numThreads = 1; // no COEP on GitHub Pages
 
+  // Check the weight host before starting, so a blocked network produces one
+  // clear sentence instead of an opaque fetch error from deep inside the
+  // library. Probed once per worker; a cached model needs no network at all,
+  // so this only gates the first load.
+  if (!hostChecked) {
+    hostChecked = true;
+    const wh = await probe(WEIGHT_HOST.host + PROBE_PATH, 12000);
+    if (!wh.ok) {
+      post({
+        type: 'error', req,
+        message: `連不上 ${WEIGHT_HOST.label}（${wh.status ? 'HTTP ' + wh.status : wh.error}）。`
+          + '模型權重只能從這裡下載，沒有可用的鏡像（其他鏡像的轉址不送 CORS 標頭，瀏覽器會擋）。'
+          + '請換一個網路（例如手機熱點）再試，或在設定頁跑「連線自我檢測」看完整結果。',
+      });
+      return;
+    }
+  }
+
   const wantsVlm = !!(vlmId && vlmId !== 'none' && loadedVlmId !== vlmId);
   const steps = (zeroShot ? 0 : 1) + (wantsVlm ? 1 : 0) || 1;
   let stepNo = 0;
@@ -228,6 +247,95 @@ async function init({ vlmId, req }) {
 
   if (stale()) return;
   done();
+}
+
+/* ------------------------------ diagnostics ----------------------------- */
+
+/**
+ * Where model weights come from.
+ *
+ * Only huggingface.co. A mirror was tried and dropped: hf-mirror.com answers
+ * curl fine and even sends Access-Control-Allow-Origin on its final response,
+ * but its FIRST hop is a 308 redirect with no CORS header, and CORS requires
+ * every response in a redirect chain to carry one -- so a browser aborts at hop
+ * one with a bare "Failed to fetch". Shipping it as a fallback would have been
+ * a safety net that cannot catch anything.
+ *
+ * The weights are 210 MB for the base model alone, so self-hosting them in the
+ * Pages repo is not an option either (GitHub caps a file at 100 MB). If this
+ * host is blocked on a network, there is no in-app workaround and the app
+ * should say so rather than retry something that cannot work.
+ */
+const WEIGHT_HOST = { host: 'https://huggingface.co/', label: 'huggingface.co' };
+const PROBE_PATH = 'Xenova/siglip-base-patch16-224/resolve/main/config.json';
+
+async function probe(url, timeoutMs = 15000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const t0 = performance.now();
+  try {
+    const r = await fetch(url, { signal: ctl.signal, cache: 'no-store' });
+    return { ok: r.ok, status: r.status, ms: Math.round(performance.now() - t0) };
+  } catch (e) {
+    return { ok: false, status: 0, ms: Math.round(performance.now() - t0), error: String(e?.name === 'AbortError' ? '逾時' : (e?.message || e)) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Check every dependency the engine needs, in the same context where it
+ * actually fails (this worker), and report each one separately. Running this
+ * is the only way to tell a blocked weight host from a blocked library CDN
+ * from a browser that cannot do dynamic import in a worker at all.
+ */
+async function selftest() {
+  const steps = [];
+
+  // 1. The library itself -- a dynamic cross-origin import inside a module
+  //    worker, which older Safari cannot do at all.
+  let lib = null;
+  for (const url of CDN) {
+    const t0 = performance.now();
+    try {
+      lib = await import(/* @vite-ignore */ url);
+      steps.push({ name: '推論函式庫', detail: url.replace('https://cdn.jsdelivr.net/npm/', ''), ok: true, ms: Math.round(performance.now() - t0) });
+      break;
+    } catch (e) {
+      steps.push({ name: '推論函式庫', detail: url.replace('https://cdn.jsdelivr.net/npm/', ''), ok: false, error: String(e?.message || e), ms: Math.round(performance.now() - t0) });
+    }
+  }
+
+  // 2. The weight host, probed directly from here -- the same origin, the same
+  //    CORS rules and the same network path the real download will take.
+  const wh = await probe(WEIGHT_HOST.host + PROBE_PATH);
+  steps.push({ name: '權重來源', detail: WEIGHT_HOST.label, ok: wh.ok, status: wh.status, error: wh.error, ms: wh.ms });
+
+  // 3. WebGPU, and what the adapter says it is.
+  let gpu = { ok: false, detail: '無 navigator.gpu' };
+  if (typeof navigator !== 'undefined' && navigator.gpu) {
+    try {
+      const a = await navigator.gpu.requestAdapter();
+      gpu = a
+        ? { ok: true, detail: a.info ? `${a.info.vendor || '?'} ${a.info.architecture || ''}`.trim() : '可用' }
+        : { ok: false, detail: 'requestAdapter() 回傳 null' };
+    } catch (e) {
+      gpu = { ok: false, detail: String(e?.message || e) };
+    }
+  }
+  steps.push({ name: 'WebGPU', detail: gpu.detail, ok: gpu.ok, soft: true });
+
+  // 4. Cache Storage -- without it every visit re-downloads the weights.
+  let cacheOk = false, cacheErr = '';
+  try {
+    const c = await caches.open('kcal-selftest');
+    await c.put('/probe', new Response('x'));
+    cacheOk = !!(await c.match('/probe'));
+    await caches.delete('kcal-selftest');
+  } catch (e) { cacheErr = String(e?.message || e); }
+  steps.push({ name: '模型快取 (Cache Storage)', detail: cacheOk ? '可寫入' : cacheErr || '不可用', ok: cacheOk });
+
+  post({ type: 'selftest', steps, libOk: !!lib });
 }
 
 /* ------------------------------- measuring ------------------------------ */
@@ -380,6 +488,7 @@ self.onmessage = async (ev) => {
     if (type === 'init') await init(payload);
     else if (type === 'analyze') await analyze(payload);
     else if (type === 'size') post({ type: 'size', id, sizes: await estimateSize(payload.vlmId) });
+    else if (type === 'selftest') await selftest();
     else if (type === 'clear-cache') {
       const names = await caches.keys();
       await Promise.all(names.filter((n) => /transformers|onnx|hf|wasm/i.test(n)).map((n) => caches.delete(n)));
