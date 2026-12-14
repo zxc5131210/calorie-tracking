@@ -474,7 +474,8 @@ function paintProgress(b) {
   // The step counter matters: a two-part load restarts the bar at the boundary,
   // and without "1/2" / "2/2" that reads as the bar jumping around at random.
   const step = p.steps > 1 ? `步驟 ${p.step}/${p.steps} · ` : '';
-  const what = p.model || (p.phase === 'vlm' ? '進階模型' : '基礎模型');
+  const what = p.model
+    || ({ vlm: '進階模型', text: '標籤編碼器', embed: '編碼標籤文字', base: '影像編碼器' }[p.phase] || '模型');
   const pct = p.pct == null ? '' : ` ${Math.round(p.pct)}%`;
   const bytes = p.total ? ` · ${fmtMB(p.loaded)} / ${fmtMB(p.total)}` : '';
   const files = p.files ? ` · 檔案 ${p.done}/${p.files}` : '';
@@ -643,7 +644,7 @@ function itemBlockHTML(it, idx) {
     <div class="item-head">
       <b>${esc(it.food.zh)}</b>
       <span style="display:flex;gap:8px;align-items:center">
-        <span class="conf">信心 ${(it.score * 100).toFixed(0)}%</span>
+        <span class="conf" title="相對分數：候選之間的餘弦相似度排名，不是機率">相對 ${(it.score * 100).toFixed(0)}</span>
         ${S.scan.items.length > 1 ? `<button class="icon-btn" data-remove="${idx}" aria-label="移除">✕</button>` : ''}
       </span>
     </div>
@@ -1319,7 +1320,13 @@ RENDERERS.settings = (b, root) => {
     N.setRecogniseScope(b.scopeSelect.value);
     await db.setKV('recogniseScope', b.scopeSelect.value);
     paintScope();
-    toast('已更新比對範圍', 'ok');
+    // The label embeddings are built from this set, so they have to be redone.
+    if (visionState().ready || visionState().loading) {
+      toast('比對範圍已變更，正在重新編碼標籤…');
+      loadEngine();
+    } else {
+      toast('已更新比對範圍', 'ok');
+    }
   });
 
   const paintCustom = () => {

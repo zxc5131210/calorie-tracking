@@ -1,19 +1,31 @@
 /**
- * vision.worker.js — all on-device inference runs here, off the UI thread.
+ * vision.worker.js -- all on-device inference runs here, off the UI thread.
  *
- * Two-stage pipeline:
+ * Why this does NOT use the zero-shot-image-classification pipeline
+ * -----------------------------------------------------------------
+ * That pipeline re-runs the TEXT encoder over every candidate label on every
+ * call. SigLIP's tokenizer pads to a fixed 64 tokens (model_max_length: 64), so
+ * scoring 136 foods meant pushing 136 x 64 = 8704 tokens through a 12-layer,
+ * 768-wide encoder in one batch -- per photo, three times over (foods, then
+ * containers, then fill levels), plus three separate image encodes. On
+ * single-threaded WASM that is minutes of compute and hundreds of MB of
+ * activations, which is why recognising a photo took the tab down.
  *
- *   Stage 1 (always on, SigLIP zero-shot, ~200 MB)
- *     - food identity : scored against every row of the local food table
- *     - container type: which bowl / plate / cup the food sits in
- *     - fill level    : how full that container is
- *     SigLIP is a scoring model, so it cannot emit malformed output -- this
- *     stage is the floor the app can always stand on.
+ * Instead the encoders are used directly and split by lifetime:
  *
- *   Stage 2 (optional VLM refine)
- *     A small instruct VLM is asked for a short structured line naming the dish
- *     and the container. It only ever *overrides* stage 1 when it parses
- *     cleanly; any failure degrades silently back to stage 1.
+ *   text  (106 MB) runs ONCE at load time, in small chunks, and is disposed
+ *                  immediately afterwards -- the label embeddings are all that
+ *                  is kept, a few hundred KB of floats.
+ *   image  (95 MB) stays resident and runs ONCE per photo.
+ *
+ * Scoring is then a dot product against the cached label matrix. Everything the
+ * old code did per photo now happens once per session.
+ *
+ * On the score: SigLIP's calibrated probability needs logit_scale and
+ * logit_bias, which this repo does not publish in config.json, so they are NOT
+ * guessed. Cosine similarity is monotonic with that sigmoid, so the RANKING is
+ * identical -- only the absolute number would differ, and the UI labels what it
+ * shows as a relative score rather than a probability.
  *
  * Grams and calories are never asked of a model -- see nutrition.js.
  */
@@ -26,7 +38,10 @@ const CDN = [
 ];
 
 let T = null;           // the transformers module
-let zeroShot = null;    // SigLIP pipeline
+let visionModel = null;    // SiglipVisionModel -- resident, one forward per photo
+let processor = null;      // SiglipImageProcessor
+let labelEmb = null;       // { food, container, fill } -> { mat: Float32Array, dim, n }
+let embeddedKey = null;    // which label set labelEmb was built from
 let vlm = null;         // optional VLM pipeline
 let loadedVlmId = null;
 let device = 'wasm';
@@ -118,6 +133,8 @@ function makeTracker(myGen) {
       step = index; steps = count; model = label; expected = exp;
       emit(phase, 0, label, exp ? { loaded: 0, total: exp } : {});
     },
+    /** Report progress for work that is compute, not download (label encoding). */
+    note(phase, pct, detail) { emit(phase, pct, detail, {}); },
     /** Force the step to read 100%: cached files may never report their bytes. */
     completeStep(phase) {
       emit(phase, 100, model, expected ? { loaded: expected, total: expected } : {});
@@ -160,9 +177,112 @@ function makeTracker(myGen) {
   };
 }
 
+/* --------------------------- label embeddings --------------------------- */
+
+/** Identity of a label set, so a scope change re-embeds and nothing else does. */
+function labelSetKey(labels) {
+  return ['food', 'container', 'fill']
+    .map((k) => `${k}:${(labels[k] || []).length}:${(labels[k] || [])[0] || ''}`)
+    .join('|');
+}
+
+/**
+ * Download size of one sub-model, for the progress bar's fixed denominator.
+ *
+ * Asks about the exact file, not about "which files would a pipeline use" --
+ * the latter answered with the combined 201 MB model and made the bar claim
+ * 201 MB for a 95 MB encoder.
+ */
+const DTYPE_SUFFIX = { q8: '_quantized', fp16: '_fp16', q4: '_q4', q4f16: '_q4f16', uint8: '_uint8', fp32: '' };
+async function modelBytes(which, dtype) {
+  try {
+    if (!T.ModelRegistry) return 0;
+    const file = `onnx/${which}_model${DTYPE_SUFFIX[dtype] ?? ''}.onnx`;
+    const meta = await T.ModelRegistry.get_file_metadata(BASE_MODEL, file);
+    return meta?.size || 0;
+  } catch { return 0; }
+}
+
+const l2normalise = (row) => {
+  let s = 0;
+  for (let i = 0; i < row.length; i++) s += row[i] * row[i];
+  const n = Math.sqrt(s) || 1;
+  for (let i = 0; i < row.length; i++) row[i] /= n;
+  return row;
+};
+
+/**
+ * Embed every label once, in small chunks, then drop the text model.
+ *
+ * Chunked because the tokenizer pads to 64 tokens: handing it all 136 food
+ * prompts at once is a 136 x 64 batch, which is both the compute spike and the
+ * activation spike that used to kill the tab. CHUNK keeps each forward small
+ * enough to be unremarkable, at the cost of more (cheap) calls.
+ */
+async function embedLabels(labels, key, dtype, tracker, stale, onDownloaded) {
+  const CHUNK = 8;
+  const groups = ['food', 'container', 'fill'];
+  const total = groups.reduce((t, g) => t + (labels[g] || []).length, 0) || 1;
+  let encoded = 0;
+
+  const [textModel, tokenizer] = await Promise.all([
+    T.SiglipTextModel.from_pretrained(BASE_MODEL, {
+      device, dtype, progress_callback: tracker.callback('text'),
+    }),
+    T.AutoTokenizer.from_pretrained(BASE_MODEL),
+  ]);
+
+  onDownloaded?.();   // download finished; what follows is compute, not bytes
+
+  try {
+    const out = {};
+    for (const g of groups) {
+      const list = labels[g] || [];
+      const rows = [];
+      let dim = 0;
+      for (let i = 0; i < list.length; i += CHUNK) {
+        if (stale()) return;
+        const batch = list.slice(i, i + CHUNK);
+        const inputs = tokenizer(batch, { padding: 'max_length', truncation: true });
+        const res = await textModel(inputs);
+        const t = res.pooler_output || res.text_embeds || res.last_hidden_state;
+        if (!t) throw new Error(`文字編碼器沒有回傳可用的輸出（可用鍵：${Object.keys(res).join(',')}）`);
+        dim = t.dims[t.dims.length - 1];
+        const data = t.data;
+        for (let b = 0; b < batch.length; b++) {
+          rows.push(l2normalise(Float32Array.from(data.subarray(b * dim, (b + 1) * dim))));
+        }
+        encoded += batch.length;
+        tracker.note('embed', (encoded / total) * 100, `已編碼 ${encoded}/${total} 個標籤`);
+      }
+      const mat = new Float32Array(rows.length * dim);
+      rows.forEach((r, i) => mat.set(r, i * dim));
+      out[g] = { mat, dim, n: rows.length };
+    }
+    labelEmb = out;
+    embeddedKey = key;
+  } finally {
+    // 106 MB back before the user has even taken a photo.
+    try { await textModel.dispose?.(); } catch { /* best effort */ }
+  }
+}
+
+/** Cosine similarity of one image embedding against a cached label matrix. */
+function scoreAgainst(imgVec, group) {
+  const { mat, dim, n } = group;
+  const scores = new Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    const off = i * dim;
+    for (let d = 0; d < dim; d++) s += imgVec[d] * mat[off + d];
+    scores[i] = s;
+  }
+  return scores;
+}
+
 /* --------------------------------- init -------------------------------- */
 
-async function init({ vlmId, req }) {
+async function init({ vlmId, req, labels }) {
   const myGen = ++gen;
   currentReq = req ?? myGen;
   const stale = () => myGen !== gen;
@@ -196,28 +316,57 @@ async function init({ vlmId, req }) {
   }
 
   const wantsVlm = !!(vlmId && vlmId !== 'none' && loadedVlmId !== vlmId);
-  const steps = (zeroShot ? 0 : 1) + (wantsVlm ? 1 : 0) || 1;
+  const labelKey = labels ? labelSetKey(labels) : null;
+  const wantsText = !!(labelKey && labelKey !== embeddedKey);
+  // Downloading the text encoder and running it over the labels are two
+  // different kinds of work with two different totals, so they get two step
+  // numbers -- sharing one made the bar fill, reset and fill again.
+  const steps = (visionModel ? 0 : 1) + (wantsText ? 2 : 0) + (wantsVlm ? 1 : 0) || 1;
   let stepNo = 0;
 
-  if (!zeroShot) {
-    // q8 on BOTH paths, deliberately. The WebGPU path used to ask for fp16,
-    // which for this model is model_fp16.onnx at 388 MB -- nearly double what
-    // the UI claimed and enough resident memory to get a phone's tab reclaimed
-    // mid-load. model_quantized.onnx (q8) is 201 MB, which is what the UI says.
-    // Using the same file for both devices also means switching device does not
-    // trigger a second download.
-    const dtype = 'q8';
+  // q8 on both devices, deliberately. The WebGPU path used to ask for fp16,
+  // which for this model is 388 MB -- nearly double what the UI claimed and
+  // enough resident memory to get a phone's tab reclaimed mid-load.
+  const DTYPE = 'q8';
+
+  // --- image encoder: stays resident, runs once per photo (95 MB) ---
+  if (!visionModel) {
     tracker.beginStep('base', {
-      index: ++stepNo, count: steps, label: '基礎辨識模型',
-      expectedBytes: await expectedBytes('zero-shot-image-classification', BASE_MODEL, dtype),
+      index: ++stepNo, count: steps, label: '影像編碼器',
+      expectedBytes: await modelBytes('vision', DTYPE),
     });
     if (stale()) return;
-    const next = await T.pipeline('zero-shot-image-classification', BASE_MODEL, {
-      device, dtype, progress_callback: tracker.callback('base'),
-    });
-    if (stale()) { next.dispose?.(); return; }
-    zeroShot = next;
+    const [vm, proc] = await Promise.all([
+      T.SiglipVisionModel.from_pretrained(BASE_MODEL, {
+        device, dtype: DTYPE, progress_callback: tracker.callback('base'),
+      }),
+      T.AutoProcessor.from_pretrained(BASE_MODEL),
+    ]);
+    if (stale()) { vm.dispose?.(); return; }
+    visionModel = vm;
+    processor = proc;
     tracker.completeStep('base');
+  }
+
+  // --- text encoder: runs once, then is thrown away (106 MB reclaimed) ---
+  if (wantsText) {
+    tracker.beginStep('text', {
+      index: ++stepNo, count: steps, label: '標籤編碼器（下載一次）',
+      expectedBytes: await modelBytes('text', DTYPE),
+    });
+    if (stale()) return;
+    try {
+      await embedLabels(labels, labelKey, DTYPE, tracker, () => stale(), () => {
+        tracker.completeStep('text');
+        tracker.beginStep('embed', { index: ++stepNo, count: steps, label: '編碼標籤文字' });
+      });
+      if (stale()) return;
+      tracker.completeStep('embed');
+    } catch (e) {
+      if (stale()) return;
+      post({ type: 'error', req, message: `標籤編碼失敗：${e.message || e}` });
+      return;
+    }
   }
 
   if (vlmId && vlmId !== 'none') {
@@ -425,30 +574,35 @@ const VLM_PROMPT =
 /** Inference progress is a separate channel from download progress. */
 const step = (pct, detail) => post({ type: 'infer', pct, detail });
 
-async function analyze({ blob, foodPrompts, containerPrompts, fillPrompts }) {
-  if (!zeroShot) throw new Error('模型尚未載入');
+async function analyze({ blob, containerPrompts, fillPrompts }) {
+  if (!visionModel || !labelEmb) throw new Error('模型尚未載入');
   const t0 = performance.now();
+
+  step(15, '讀取照片');
   const img = await T.RawImage.fromBlob(blob);
 
-  step(10, '辨識食物種類');
-  const foodRes = await zeroShot(img, foodPrompts);
+  // ONE image forward for the whole photo. The old code ran the image encoder
+  // three times (once per label set) and the text encoder 155 times.
+  step(40, '影像編碼');
+  const inputs = await processor(img);
+  const out = await visionModel(inputs);
+  const pooled = out.pooler_output || out.image_embeds || out.last_hidden_state;
+  if (!pooled) throw new Error(`影像編碼器沒有回傳可用的輸出（可用鍵：${Object.keys(out).join(',')}）`);
+  const dim = pooled.dims[pooled.dims.length - 1];
+  const imgVec = l2normalise(Float32Array.from(pooled.data.subarray(0, dim)));
 
-  step(55, '判斷盛裝容器');
-  const contRes = await zeroShot(img, containerPrompts.map((c) => c.prompt));
-
-  step(80, '判斷盛裝比例');
-  const fillRes = await zeroShot(img, fillPrompts.map((f) => f.prompt));
+  step(70, '比對標籤');
+  const foodScores = scoreAgainst(imgVec, labelEmb.food);
+  const contScores = scoreAgainst(imgVec, labelEmb.container);
+  const fillScores = scoreAgainst(imgVec, labelEmb.fill);
 
   const result = {
     type: 'result',
-    ms: Math.round(performance.now() - t0),
     device,
     engine: loadedVlmId ? `siglip + ${loadedVlmId.split('/').pop()}` : 'siglip',
-    // the pipeline returns labels in score order, so map label back to its index
-    foods: topK(foodRes.map((r) => ({ i: foodPrompts.indexOf(r.label), score: r.score })), 6)
-      .filter((x) => x.i >= 0),
-    container: pickId(contRes, containerPrompts),
-    fill: pickId(fillRes, fillPrompts),
+    foods: topK(foodScores.map((score, i) => ({ i, score })), 6),
+    container: pickBest(contScores, containerPrompts),
+    fill: pickBest(fillScores, fillPrompts),
     vlm: null,
   };
 
@@ -456,9 +610,8 @@ async function analyze({ blob, foodPrompts, containerPrompts, fillPrompts }) {
     step(90, '進階模型細修');
     try {
       const messages = [{ role: 'user', content: [{ type: 'image', image: img }, { type: 'text', text: VLM_PROMPT }] }];
-      const out = await vlm(messages, { max_new_tokens: 72, do_sample: false });
-      const text = extractText(out);
-      result.vlm = parseVlm(text);
+      const o = await vlm(messages, { max_new_tokens: 72, do_sample: false });
+      result.vlm = parseVlm(extractText(o));
     } catch (e) {
       result.vlmError = String(e?.message || e);
     }
@@ -468,10 +621,11 @@ async function analyze({ blob, foodPrompts, containerPrompts, fillPrompts }) {
   post(result);
 }
 
-function pickId(res, defs) {
-  const best = res.reduce((a, b) => (b.score > a.score ? b : a), res[0]);
-  const def = defs.find((d) => d.prompt === best.label);
-  return { id: def ? def.id : null, score: best.score };
+/** Highest-scoring entry of a label group, mapped back to its id. */
+function pickBest(scores, defs) {
+  let bi = 0;
+  for (let i = 1; i < scores.length; i++) if (scores[i] > scores[bi]) bi = i;
+  return { id: defs[bi]?.id ?? null, score: scores[bi] ?? 0 };
 }
 
 function extractText(out) {
