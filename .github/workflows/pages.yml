@@ -57,9 +57,20 @@ jobs:
 
       - uses: actions/configure-pages@v5
 
-      - uses: actions/upload-pages-artifact@v3
+      # deploy-pages@v4 could not see the artifact that upload-pages-artifact@v3
+      # had just uploaded successfully (run #2: "Artifact ID is 16711889367" from
+      # upload, then "Found 0 artifact(s)" from deploy). The REST API did list it,
+      # so the write path worked and only the runtime list path that v4 uses was
+      # returning nothing. v5 of both actions is on a newer artifact client.
+      - uses: actions/upload-pages-artifact@v5
+        id: upload
         with:
           path: .
+          # v5 defaults this to false, which would drop .nojekyll
+          include-hidden-files: true
+
+      - name: Report what was uploaded
+        run: echo "artifact_id=${{ steps.upload.outputs.artifact_id }}"
 
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
