@@ -1,16 +1,15 @@
 /**
  * Kcal remote recognition proxy — Cloudflare Worker.
  *
- * Why this exists rather than the Lambda in ../
- * ---------------------------------------------
+ * Why this exists rather than an AWS Lambda
+ * -----------------------------------------
  * The Lambda route died in the only AWS account available: `lambda:CreateFunction`
  * is an explicit deny on the permission set, and `bedrock:InvokeModel` is an
  * explicit deny in an Organizations SCP. Both are deliberate company-wide
  * controls, so there is nothing to route around. This Worker is the same proxy
- * on infrastructure the user owns personally.
- *
- * The request and response contract is IDENTICAL to handler.py, so the client
- * needs no changes at all -- only a different endpoint URL.
+ * on infrastructure the user owns personally. The Lambda implementation has
+ * been deleted -- keeping it suggested a fallback that does not exist -- but it
+ * is recoverable from git history.
  *
  * What it does NOT do
  * -------------------

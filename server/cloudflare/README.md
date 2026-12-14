@@ -1,6 +1,6 @@
 # 雲端辨識代理 — Cloudflare Worker
 
-與 `../handler.py`（AWS Lambda 版）**請求與回應格式完全相同**，所以前端一行都不用改，只要換端點網址。
+**請求與回應格式**是前端唯一依賴的介面（見 `assets/js/vision.js` 的 `analyzeRemote`），換後端只要維持這個格式就不用動前端。
 
 ## 為什麼是這個而不是 Lambda
 

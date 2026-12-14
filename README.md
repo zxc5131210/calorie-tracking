@@ -104,8 +104,9 @@ GitHub Pages：push 到 `main` 會由 `.github/workflows/pages.yml` 自動部署
 * 模型拒絕的調校參數會自動卸除並記住
 * **每日請求上限**（預設 200 次／日，存在 KV）
 
-`server/` 下另有等價的 AWS Lambda + Bedrock 版本，但在手上的 AWS 帳號被組織 SCP `p-1r57q7rf` 擋死，
-`bedrock:InvokeModel` 是明確 deny。保留是因為在正常帳號可用。
+曾經有一份等價的 AWS Lambda + Bedrock 實作，已經刪掉 —— 它在手上唯一的 AWS 帳號被組織 SCP
+`p-1r57q7rf` 擋死（`bedrock:InvokeModel` 是明確 deny），留著只是讓人以為有第二條路可走。
+程式碼在 git 歷史裡，真的要的話取得回來。
 
 ### token 不是安全機制，要知道它擋不住什麼
 

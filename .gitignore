@@ -3,3 +3,9 @@
 node_modules/
 __pycache__/
 *.pyc
+
+# wrangler's local cache. It holds the Cloudflare account id and name, and is a
+# build artifact regardless -- it was committed once by accident, into a public
+# repository. Untracking it does NOT remove it from history; the exposure is an
+# account identifier rather than a credential, so it is not worth a rewrite.
+.wrangler/
