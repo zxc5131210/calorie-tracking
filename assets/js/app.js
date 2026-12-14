@@ -244,45 +244,59 @@ function renderEngineGrid(el) {
         <span class="eo-meta">${esc(e.size)}${e.vlmId ? ` · ${esc(e.vlmId.split('/').pop())}` : ''}</span>
       </span>
     </button>`).join('');
-  el.onclick = async (ev) => {
+  el.onclick = (ev) => {
     const id = ev.target.closest('[data-engine]')?.dataset.engine;
     if (!id || id === S.engineId) return;
+    // Paint first, persist second. The selection has to land in the DOM in the
+    // same tick as the tap -- awaiting IndexedDB before touching the DOM makes
+    // the UI lag behind the tap for as long as the write takes.
     S.engineId = id;
-    await db.setKV('engineId', id);
     $$('.engine-opt', el).forEach((o) => o.classList.toggle('is-active', o.dataset.engine === id));
     loadEngine();
+    db.setKV('engineId', id).catch((e) => toast(`選擇無法保存：${e.message}`, 'err'));
   };
 }
 
+/**
+ * Chip + hint for the model card. Must be re-run on every engine state change,
+ * not just at page render -- the engine finishes downloading long after the
+ * page was drawn, and before this was wired to the event stream the card sat on
+ * "尚未載入" until you navigated away and back.
+ */
 function paintEngineCard(b) {
   const vs = visionState();
-  if (!b.engineChip) return;
-  const eng = ENGINES.find((e) => e.id === S.engineId);
+  if (!b || !b.engineChip) return;
+  const eng = ENGINES.find((e) => e.id === S.engineId) || ENGINES[0];
   if (vs.ready) {
     b.engineChip.textContent = `已就緒 · ${vs.device === 'webgpu' ? 'WebGPU' : 'WASM (CPU)'}`;
     b.engineChip.className = 'chip ok';
   } else if (vs.loading) {
-    b.engineChip.textContent = '下載／載入中…'; b.engineChip.className = 'chip warn';
+    b.engineChip.textContent = `載入「${eng.name}」中…`;
+    b.engineChip.className = 'chip warn';
   } else {
-    b.engineChip.textContent = '尚未載入'; b.engineChip.className = 'chip';
+    b.engineChip.textContent = '尚未載入';
+    b.engineChip.className = 'chip';
   }
-  b.engineHint.innerHTML = vs.ready
-    ? `目前引擎：<b>${esc(eng.name)}</b>${vs.vlm ? `（含 ${esc(vs.vlm.split('/').pop())}）` : ''}。${vs.device === 'wasm' ? '這台裝置沒有 WebGPU，改用 CPU 推論，速度會慢不少。' : ''}`
-    : '第一次使用需要下載模型權重（之後會留在瀏覽器快取，離線可用）。按下方按鈕或直接選照片即可開始載入。';
-  if (!vs.ready && !vs.loading) {
-    b.engineHint.innerHTML += ` <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入模型</button>`;
+  if (!b.engineHint) return;
+  if (vs.ready) {
+    b.engineHint.innerHTML = `目前引擎：<b>${esc(eng.name)}</b>${vs.vlm ? `（含 ${esc(vs.vlm.split('/').pop())}）` : ''}。`
+      + (vs.device === 'wasm' ? '這台裝置沒有 WebGPU，改用 CPU 推論，速度會慢不少。' : '');
+  } else if (vs.loading) {
+    b.engineHint.innerHTML = `正在下載並初始化 <b>${esc(eng.name)}</b>（${esc(eng.size)}）。可以留在這一頁看進度，完成後會通知你。`;
+  } else {
+    b.engineHint.innerHTML = `已選擇 <b>${esc(eng.name)}</b>（${esc(eng.size)}）。第一次使用需要下載模型權重，之後會留在瀏覽器快取、離線可用。`
+      + ' <button class="btn btn-sm btn-primary" data-load-engine style="margin-left:6px">載入模型</button>';
     b.engineHint.querySelector('[data-load-engine]')?.addEventListener('click', loadEngine);
   }
 }
 
-let engineProgressEl = null;
-
 function loadEngine() {
-  const b = bindsOf($('#view'));
-  engineProgressEl = b.engineProgress || null;
-  paintEngineCard(b);
-  return initEngine(S.engineId)
-    .then(() => { if (S.route === 'scan' || S.route === 'settings') paintEngineCard(bindsOf($('#view'))); toast('模型已就緒', 'ok'); })
+  // initEngine() emits 'loading' synchronously, and the vision event handler
+  // repaints the card from that -- so do NOT paint here first, or the card is
+  // rendered from a state where loading is still false.
+  const p = initEngine(S.engineId);
+  return p
+    .then(() => toast('模型已就緒', 'ok'))
     .catch((e) => toast(e.message, 'err'));
 }
 
@@ -780,7 +794,8 @@ RENDERERS.settings = (b, root) => {
     toast('已儲存設定', 'ok');
   });
 
-  renderEngineGrid(b.engineGrid2);
+  renderEngineGrid(b.engineGrid);
+  paintEngineCard(b);
 
   db.countEntries().then(async (n) => {
     const u = await db.usage();
@@ -819,27 +834,32 @@ RENDERERS.settings = (b, root) => {
 /* -------------------------------- boot ---------------------------------- */
 
 onVision((m) => {
-  const pill = $('#engine-pill'), dot = $('#engine-dot'), label = $('#engine-label');
-  void dot;
+  const pill = $('#engine-pill'), label = $('#engine-label');
+  const b = bindsOf($('#view'));
+
   if (m.type === 'loading') { pill.dataset.state = 'loading'; label.textContent = '載入模型…'; }
   if (m.type === 'progress') {
     pill.dataset.state = 'loading';
     label.textContent = m.pct == null ? '下載中…' : `${m.phase === 'infer' ? '辨識' : '下載'} ${Math.round(m.pct)}%`;
-    const box = $('[data-bind="engineProgress"]');
-    if (box) {
-      box.hidden = false;
-      box.querySelector('i').style.width = `${Math.max(2, m.pct || 0)}%`;
-      box.querySelector('small').textContent = `${m.phase === 'vlm' ? '進階模型' : m.phase === 'base' ? '基礎模型' : '推論'} ${m.detail || ''}`;
+    if (b.engineProgress) {
+      b.engineProgress.hidden = false;
+      b.engineProgress.querySelector('i').style.width = `${Math.max(2, m.pct || 0)}%`;
+      b.engineProgress.querySelector('small').textContent =
+        `${m.phase === 'vlm' ? '進階模型' : m.phase === 'base' ? '基礎模型' : '推論'} ${m.detail || ''}`;
     }
   }
   if (m.type === 'ready') {
     pill.dataset.state = 'ready';
     label.textContent = `就緒 · ${m.device === 'webgpu' ? 'WebGPU' : 'CPU'}`;
-    const box = $('[data-bind="engineProgress"]'); if (box) box.hidden = true;
+    if (b.engineProgress) b.engineProgress.hidden = true;
   }
   if (m.type === 'error') { pill.dataset.state = 'error'; label.textContent = '模型錯誤'; toast(m.message, 'err'); }
   if (m.type === 'warn') toast(m.message, 'err');
   if (m.type === 'cache-cleared') toast('模型快取已清除', 'ok');
+
+  // Keep the card in step with the engine. Skipped for 'progress' so a chatty
+  // download does not rebuild the hint markup dozens of times a second.
+  if (m.type !== 'progress') paintEngineCard(b);
 });
 
 $('#tabbar').addEventListener('click', (ev) => {
