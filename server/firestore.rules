@@ -1,0 +1,76 @@
+rules_version = '2';
+
+// Kcal — Firestore security rules
+//
+// READ THIS BEFORE ASSUMING ANYTHING IS PROTECTED.
+//
+// There is no authentication in this app. Signing in means typing a name, so
+// these rules CANNOT tell one person from another: anyone who opens the public
+// site, or anyone with curl and the project id, can read, change and delete
+// every account's records. That was chosen deliberately for a shared household
+// tracker, where the goal is separate record sets rather than privacy.
+//
+// What the rules below still do is stop the project being used as somebody
+// else's free database. Writes must look like this app's own data -- the right
+// collections, a bounded number of fields, bounded string lengths -- and every
+// path outside users/** is denied, which is the default for anything not
+// matched here. That is abuse limiting, NOT access control, and the difference
+// matters: it protects the Firebase bill, not the contents.
+//
+// If privacy is ever wanted, the smallest change that buys it is Firebase
+// Anonymous Auth plus an owner uid on each account, which costs cross-device
+// access by name -- that trade was considered and declined.
+//
+// Deploy: Firebase console -> Firestore Database -> Rules -> paste -> Publish.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Reject anything implausibly large before it is stored. Firestore has no
+    // byte-size test in rules, so field count plus string length is the
+    // available approximation.
+    function boundedText(v, max) {
+      return !(v is string) || v.size() <= max;
+    }
+
+    function sane(d) {
+      return d.keys().size() <= 40
+        && boundedText(d.get('title', ''), 200)
+        && boundedText(d.get('note', ''), 2000)
+        && boundedText(d.get('cat', ''), 60);
+    }
+
+    match /users/{user} {
+      // The account document: just a display name and timestamps.
+      allow read: if true;
+      allow write: if request.resource.data.keys().hasOnly(['name', 'createdAt', 'lastSeen'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 60;
+
+      match /entries/{entryId} {
+        allow read: if true;
+        allow delete: if true;
+        allow create, update: if sane(request.resource.data)
+          && request.resource.data.ts is number
+          && request.resource.data.type in ['meal', 'expense']
+          // items is the per-dish breakdown; a meal with hundreds of rows is
+          // not a meal.
+          && (!('items' in request.resource.data.keys())
+              || (request.resource.data.items is list && request.resource.data.items.size() <= 40));
+      }
+
+      match /kv/{key} {
+        // Profile and settings. Only ever a single wrapped value.
+        allow read: if true;
+        allow delete: if true;
+        allow create, update: if request.resource.data.keys().hasOnly(['v', 'updatedAt']);
+      }
+    }
+
+    // Everything else is denied because nothing above allows it. Firestore
+    // evaluates `allow` rules additively and has no deny that overrides one, so
+    // a catch-all `allow read, write: if false` would be decoration -- security
+    // here comes from the absence of a matching allow, which is why no rule
+    // above uses a {document=**} wildcard.
+  }
+}

@@ -434,3 +434,36 @@ details.custom-food[open]>summary{margin-bottom:12px}
   .tab{flex-direction:row;gap:8px;font-size:.86rem;padding:9px 16px;border-radius:var(--r-pill)}
   .toasts{bottom:28px}
 }
+
+/* ------------------------------- sign-in -------------------------------- */
+#signin-root{
+  position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;
+  padding:20px;background:var(--bg);overflow:auto
+}
+#signin-root[hidden]{display:none}
+.signin-card{
+  width:100%;max-width:420px;background:var(--surface);border:1px solid var(--stroke);
+  border-radius:var(--r-lg);padding:26px 22px;box-shadow:var(--shadow)
+}
+.signin-brand{display:flex;align-items:center;gap:12px;margin-bottom:22px}
+.signin-brand .logo{
+  width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;
+  background:var(--accent);color:#06240f;font-weight:900;font-size:1.1rem
+}
+.signin-brand b{display:block;font-size:1.05rem;line-height:1.2}
+.signin-brand small{font-size:.74rem}
+.signin-card h2{font-size:1.3rem;margin:0 0 6px}
+.signin-known{display:flex;flex-direction:column;gap:8px;margin:14px 0}
+.signin-known:empty{display:none}
+.signin-known button{
+  display:flex;align-items:center;gap:10px;width:100%;text-align:left;cursor:pointer;
+  padding:12px 14px;border-radius:var(--r);border:1px solid var(--stroke);
+  background:var(--surface-2);color:var(--text);font-size:.95rem;font-weight:600
+}
+.signin-known button:hover{border-color:var(--accent)}
+.signin-known button .who{
+  width:26px;height:26px;border-radius:50%;flex:none;display:grid;place-items:center;
+  background:color-mix(in srgb,var(--accent) 22%,transparent);color:var(--accent);
+  font-size:.78rem;font-weight:800
+}
+#signin-go{width:100%;margin-top:14px}
