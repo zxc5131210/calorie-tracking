@@ -230,6 +230,14 @@
         <small class="muted"></small>
       </div>
       <p class="hint" data-bind="engineHint"></p>
+      <div class="field" style="margin-top:14px">
+        <label>拍照辨識比對範圍</label>
+        <select class="input" data-bind="scopeSelect">
+          <option value="core">常見品項（快）</option>
+          <option value="full">完整資料庫（慢，但涵蓋廣）</option>
+        </select>
+      </div>
+      <p class="hint" data-bind="scopeHint"></p>
       <p class="hint">模型權重由 Hugging Face CDN 下載一次後存進瀏覽器快取，之後離線也能用。照片、推論與所有紀錄都只存在本機 IndexedDB。</p>
       <div class="row-btns">
         <button class="btn btn-ghost" data-act="clear-model-cache">清除模型快取</button>
