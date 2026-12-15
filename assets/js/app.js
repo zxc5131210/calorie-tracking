@@ -505,15 +505,10 @@ function itemBlockHTML(it, idx) {
     </div>
     <div class="field">
       <label>品項（辨識錯了就改這裡）</label>
-      <select class="input" data-food="${idx}">
-        <optgroup label="辨識候選">
-          ${(it.alternatives || []).map((a) => `<option value="${a.food.id}" ${a.food.id === it.food.id ? 'selected' : ''}>${esc(a.food.zh)} — ${(a.score * 100).toFixed(0)}%</option>`).join('')}
-        </optgroup>
-        ${N.CATEGORIES.map((cg) => {
-    const rows = N.foods().filter((f) => (f.custom ? 'custom' : f.cat) === cg.id);
-    return rows.length ? `<optgroup label="${esc(cg.zh)}">${rows.map((f) => `<option value="${f.id}" ${f.id === it.food.id ? 'selected' : ''}>${esc(f.zh)}</option>`).join('')}</optgroup>` : '';
-  }).join('')}
-      </select>
+      <button type="button" class="input picker-trigger" data-pickfood="${idx}">
+        <span>${esc(it.food.zh)}${it.food.estimated ? ' <span class="est-tag">AI 估計</span>' : ''}</span>
+        <span class="muted">搜尋／更換 ▾</span>
+      </button>
     </div>
     <div class="form-grid">
       <div class="field">
@@ -550,6 +545,74 @@ function itemBlockHTML(it, idx) {
   </div>`;
 }
 
+/**
+ * Point one scan item at a different food.
+ *
+ * The portion resets to that food's default because the old container and fill
+ * were judged for a different dish, and both manual overrides are dropped --
+ * they described the previous food's numbers and would otherwise carry over
+ * silently onto the new one. Servings survives, since "two of them" stays true
+ * whatever the dish turns out to be.
+ */
+function setItemFood(idx, food, b) {
+  const it = S.scan.items[idx];
+  if (!food || food.id === it.food.id) return;
+  it.food = food;
+  it.portion = { ...N.defaultPortion(food), servings: it.portion.servings };
+  it.manualGrams = null;
+  it.manualKcal = null;
+  renderResults(b);
+}
+
+/**
+ * Search, pick, or create the food for one recognised dish.
+ *
+ * A sheet rather than an inline control: the item card already carries
+ * container, fill, servings, weight and calories, and a search box plus a 564
+ * row list does not fit under them. It also lets the recognition candidates sit
+ * at the top, which is the one-tap case the select used to serve.
+ */
+function foodPickerSheet(idx, b) {
+  const it = S.scan.items[idx];
+  const alts = (it.alternatives || []).filter((x) => x.food);
+
+  openSheet('選擇品項', `
+    ${alts.length > 1 ? `<div class="field"><label>辨識候選</label><div class="cand-chips">${
+      alts.map((x) => `<button type="button" class="chip-pick${x.food.id === it.food.id ? ' is-sel' : ''}" data-alt="${x.food.id}">${esc(x.food.zh)}</button>`).join('')
+    }</div></div>` : ''}
+    ${pickerHTML('fp')}
+    ${customFoodHTML('fp')}`, () => {
+    mountPicker('fp', {
+      selectedId: it.food.id,
+      autoSelect: false,
+      onPick: (food) => { setItemFood(idx, food, b); closeSheet(); },
+    });
+
+    $$('[data-alt]').forEach((btn) => btn.addEventListener('click', () => {
+      setItemFood(idx, N.getFood(btn.dataset.alt), b);
+      closeSheet();
+    }));
+
+    // Typing a name that matches nothing is the moment to offer creating it, so
+    // the query is carried into the new-item form instead of being retyped.
+    const q = $('#fp-q');
+    q.addEventListener('input', () => {
+      const v = q.value.trim();
+      const none = !!$('.picker-empty', $('#fp-list'));
+      if (none && v) {
+        $('#fp-cf').open = true;
+        if (!$('#fp-cf-name').value.trim()) $('#fp-cf-name').value = v;
+      }
+    });
+
+    mountCustomFood('fp', (food) => {
+      setItemFood(idx, food, b);
+      closeSheet();
+    });
+    q.focus();
+  });
+}
+
 function wireItemBlocks(b) {
   const rerenderItem = (idx) => {
     const blocks = $$('.item-block', b.portion);
@@ -565,14 +628,10 @@ function wireItemBlocks(b) {
 
   b.portion.onchange = (ev) => {
     const t = ev.target;
-    const idx = Number(t.dataset.food ?? t.dataset.container ?? t.dataset.fill ?? -1);
+    // The food itself is no longer a select; it goes through foodPickerSheet.
+    const idx = Number(t.dataset.container ?? t.dataset.fill ?? -1);
     if (idx < 0) return;
     const it = S.scan.items[idx];
-    if (t.dataset.food) {
-      it.food = N.getFood(t.value);
-      it.portion = { ...N.defaultPortion(it.food), servings: it.portion.servings };
-      it.manualGrams = null;
-    }
     if (t.dataset.container) { it.portion.container = t.value; it.manualGrams = null; }
     if (t.dataset.fill) { it.portion.fill = t.value; it.manualGrams = null; }
     it.manualKcal = null;
@@ -628,6 +687,8 @@ function wireItemBlocks(b) {
   });
 
   b.portion.onclick = (ev) => {
+    const pf = ev.target.closest('[data-pickfood]');
+    if (pf) { foodPickerSheet(Number(pf.dataset.pickfood), b); return; }
     const rst = ev.target.closest('[data-kcalreset]');
     if (rst) {
       const idx = Number(rst.dataset.kcalreset);
@@ -994,7 +1055,13 @@ function pickerHTML(domId) {
  * @param {object} opts { selectedId, onPick(food) }
  * @returns {{render:(q?:string)=>void, select:(id:string)=>void, selected:()=>object}}
  */
-function mountPicker(domId, { selectedId = null, onPick = () => {} } = {}) {
+/**
+ * autoSelect picks the first match as you type, which is right when picking only
+ * updates a preview (the manual-add sheet) and wrong when it commits and closes
+ * (the per-dish picker) -- there, the first keystroke dismissed the sheet before
+ * anything could be searched.
+ */
+function mountPicker(domId, { selectedId = null, onPick = () => {}, autoSelect = true } = {}) {
   const q = $(`#${domId}-q`);
   const list = $(`#${domId}-list`);
   let sel = selectedId;
@@ -1042,7 +1109,7 @@ function mountPicker(domId, { selectedId = null, onPick = () => {} } = {}) {
     render(q.value);
     // Auto-select the single obvious match so one tap is enough after a search.
     const first = $('.picker-item', list);
-    if (q.value.trim() && first) select(first.dataset.pick);
+    if (autoSelect && q.value.trim() && first) select(first.dataset.pick);
   });
 
   render();
@@ -1072,7 +1139,11 @@ function customFoodHTML(domId) {
         <div class="field"><label>脂肪 g（選填）</label><input class="input" type="number" inputmode="decimal" id="${domId}-cf-f" placeholder="不填"></div>
       </div>
       <p class="hint">三大營養素留白不會亂猜，該品項在營養素統計裡會標示為未填。</p>
-      <button class="btn btn-primary btn-sm" id="${domId}-cf-save" style="margin-top:10px">新增並選用</button>
+      <div class="row-btns">
+        <button class="btn btn-ghost btn-sm" id="${domId}-cf-ai">☁ 自動查詢營養值</button>
+        <button class="btn btn-primary btn-sm" id="${domId}-cf-save">新增並選用</button>
+      </div>
+      <p class="hint" id="${domId}-cf-ai-note" style="margin-top:8px"></p>
     </details>`;
 }
 
@@ -1082,6 +1153,51 @@ function mountCustomFood(domId, onCreated) {
   const syncBasis = () => { serveWrap.hidden = basis.value !== 'serving'; };
   basis.addEventListener('change', syncBasis);
   syncBasis();
+
+  /**
+   * Fill the form from a lookup, as DEFAULTS rather than as a submission.
+   *
+   * Nothing is created here on purpose: the figures are a model's estimate, and
+   * the user gets to see and change them before they enter the food table. That
+   * is the difference between a helpful prefill and the app quietly inventing a
+   * row on their behalf.
+   */
+  const aiBtn = $(`#${domId}-cf-ai`);
+  const aiNote = $(`#${domId}-cf-ai-note`);
+  aiBtn.addEventListener('click', async () => {
+    const name = $(`#${domId}-cf-name`).value.trim();
+    if (!name) { aiNote.innerHTML = '<b style="color:var(--danger)">請先填品項名稱</b>'; return; }
+    const label = aiBtn.textContent;
+    aiBtn.disabled = true;
+    aiBtn.textContent = '查詢中…';
+    aiNote.textContent = '';
+    try {
+      const { foods, rejected } = await lookupFoods([name]);
+      const f = foods?.[0];
+      if (!f) {
+        aiNote.innerHTML = '<b style="color:var(--danger)">查不到可信的營養值</b>'
+          + (rejected?.length ? `（${esc(rejected.map((x) => x.why).join('；'))}）` : '')
+          + '，請自己填。';
+        return;
+      }
+      $(`#${domId}-cf-kcal`).value = f.kcal;
+      basis.value = 'per100';
+      syncBasis();
+      $(`#${domId}-cf-serve`).value = f.serve;
+      $(`#${domId}-cf-cat`).value = f.cat;
+      $(`#${domId}-cf-p`).value = f.p;
+      $(`#${domId}-cf-c`).value = f.c;
+      $(`#${domId}-cf-f`).value = f.f;
+      aiNote.innerHTML = `<b style="color:var(--warn)">已填入 AI 估計值</b>：每 100 g ${f.kcal} kcal`
+        + `，建議一份 ${f.serve} g${f.note ? `（${esc(f.note)}）` : ''}。`
+        + '<br>這是估計不是查表值，<b>按「新增並選用」之前可以直接改</b>。';
+    } catch (e) {
+      aiNote.innerHTML = `<b style="color:var(--danger)">查詢失敗：${esc(e.message)}</b>`;
+    } finally {
+      aiBtn.disabled = false;
+      aiBtn.textContent = label;
+    }
+  });
 
   $(`#${domId}-cf-save`).addEventListener('click', async () => {
     try {
