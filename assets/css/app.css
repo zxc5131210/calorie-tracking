@@ -347,6 +347,9 @@ input[type=range]{flex:1;accent-color:var(--accent);height:24px}
   overflow:hidden;
 }
 .entry-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.entry-thumb img[hidden]{display:none}
+.entry-thumb i{font-style:normal}
+.entry-thumb.has-img i{display:none}
 .entry-thumb.has-img{background:#000}
 /* The whole row opens the record, so it has to look like it does. */
 .entry[data-open]{cursor:pointer}
