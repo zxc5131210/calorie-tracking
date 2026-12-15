@@ -4,7 +4,7 @@
 
 import * as db from './db.js';
 import * as N from './nutrition.js';
-import { analyzeRemote, pingCloud, setCloud, cloudReady, cloudSource, cloudEndpoint, matchFood } from './vision.js';
+import { analyzeRemote, lookupFoods, pingCloud, setCloud, cloudReady, cloudSource, cloudEndpoint, matchFood } from './vision.js';
 import { barChart, stackedBar, rankList, emptyBox, ringDash } from './charts.js';
 import { firebaseConfigured } from './firebase-config.js';
 
@@ -382,7 +382,44 @@ async function runAnalysis(b) {
   bb.portion.innerHTML = ''; bb.totals.innerHTML = '';
   setPill('busy', '辨識中…');
   try {
-    const { dishes, unmatched, meta } = await analyzeRemote(S.scan.blob);
+    let { dishes, unmatched, meta } = await analyzeRemote(S.scan.blob);
+
+    // Dishes the table does not have: ask the service for per-100 g figures and
+    // add them, rather than dropping the dish. Those figures are ESTIMATES --
+    // flagged on the row, on the card and in settings -- which is a deliberate
+    // relaxation of this app's rule that nutrition only ever comes from the
+    // measured table. Without it, an unlisted dish silently contributes zero to
+    // the day, which is a worse error than a labelled estimate.
+    let learned = [];
+    let rejected = [];
+    if (unmatched.length) {
+      bb.candidates.innerHTML = `<div class="empty"><span class="e-ico">☁</span>`
+        + `查詢「${esc(unmatched.join('、'))}」的營養值…</div>`;
+      try {
+        const got = await lookupFoods(unmatched);
+        rejected = got.rejected || [];
+        const made = (got.foods || []).map((f) => N.makeEstimatedFood(f));
+        if (made.length) {
+          N.setCustomFoods([...made, ...N.customFoods()]);
+          await db.setKV('customFoods', N.customFoods());
+          learned = made;
+          dishes = dishes.concat(made.map((food) => ({
+            food,
+            score: 1,
+            remoteName: food.zh,
+            note: food.estNote,
+            container: N.defaultPortion(food).container,
+            fill: N.defaultPortion(food).fill,
+            servings: 1,
+          })));
+          unmatched = unmatched.filter((n) => !made.some((f) => f.zh === n));
+        }
+      } catch (e) {
+        // A failed lookup must not lose the dishes that DID match.
+        rejected = [{ name: unmatched.join('、'), why: e.message }];
+      }
+    }
+
     if (!dishes.length) {
       setPill('ready', '就緒');
       bb.candidates.innerHTML = emptyBox(
@@ -401,6 +438,15 @@ async function runAnalysis(b) {
     }));
     const usage = meta.usage?.input ? `，用掉 ${meta.usage.input}+${meta.usage.output} tokens` : '';
     const left = meta.remaining != null ? `今天還可以辨識 ${meta.remaining} 次。` : '';
+    const learnedNote = learned.length
+      ? `<br>資料庫原本沒有「${esc(learned.map((f) => f.zh).join('、'))}」，已查詢並加入 —— `
+        + `<b style="color:var(--warn)">這些營養值是 AI 估計，不是查表值</b>，`
+        + `請對照實際狀況調整，可在設定 → 我的品項刪除。`
+      : '';
+    const rejectedNote = rejected.length
+      ? `<br><b style="color:var(--danger)">${esc(rejected.map((x) => x.name).join('、'))} 查不到可信的營養值</b>`
+        + `（${esc(rejected.map((x) => x.why).join('；'))}），沒有加入。`
+      : '';
     S.scan.meta = {
       ms: meta.ms,
       device: '雲端',
@@ -408,6 +454,8 @@ async function runAnalysis(b) {
       scanNote: `辨識出 ${dishes.length} 道菜${usage}。${left}`
         + (unmatched.length ? `另外讀到「${unmatched.join('、')}」但資料庫沒有對應品項，沒有列入 —— 硬套相近品項會把錯的營養值算進去。` : '')
         + '分量與熱量仍由本機的容器幾何與營養表計算，模型只負責認菜。'
+        + learnedNote
+        + rejectedNote
         + dishes.filter((d) => d.note).map((d) => `<br>· ${esc(d.food.zh)}：${esc(d.note)}`).join(''),
     };
     setPill('ready', '就緒');
@@ -486,7 +534,14 @@ function itemBlockHTML(it, idx) {
       <input type="range" min="10" max="1200" step="5" value="${grams}" data-grams="${idx}">
       <span class="gram-out" data-gramout="${idx}">${grams} g</span>
     </div>
-    <p class="hint" style="margin:0" data-basis="${idx}">估算依據：${esc(basis)} → <b>${mac.kcal} kcal</b></p>
+    <div class="kcal-row">
+      <label for="kcal-${idx}">熱量</label>
+      <input class="input kcal-input" id="kcal-${idx}" type="number" inputmode="numeric" min="0" max="9000"
+             data-kcal="${idx}" value="${it.manualKcal ?? mac.kcal}">
+      <span class="muted" style="font-size:.8rem">kcal</span>
+      <button class="btn btn-ghost btn-sm" data-kcalreset="${idx}"${it.manualKcal == null ? ' hidden' : ''}>↺ 用估算值</button>
+    </div>
+    <p class="hint" style="margin:0" data-basis="${idx}">${basisHTML(it, mac)}</p>
   </div>`;
 }
 
@@ -515,6 +570,7 @@ function wireItemBlocks(b) {
     }
     if (t.dataset.container) { it.portion.container = t.value; it.manualGrams = null; }
     if (t.dataset.fill) { it.portion.fill = t.value; it.manualGrams = null; }
+    it.manualKcal = null;
     rerenderItem(idx);
   };
 
@@ -524,11 +580,23 @@ function wireItemBlocks(b) {
       const idx = Number(t.dataset.serv);
       S.scan.items[idx].portion.servings = Number(t.value);
       S.scan.items[idx].manualGrams = null;
+      S.scan.items[idx].manualKcal = null;
       $(`[data-servout="${idx}"]`, b.portion).textContent = `${t.value} 份`;
       syncGrams(idx, b);
     }
+    if (t.dataset.kcal !== undefined) {
+      const idx = Number(t.dataset.kcal);
+      const v = Number(t.value);
+      S.scan.items[idx].manualKcal = t.value === '' || !Number.isFinite(v) ? null : Math.max(0, Math.min(9000, v));
+      paintBasis(idx, b);
+      paintTotals(b);
+    }
     if (t.dataset.grams !== undefined) {
       const idx = Number(t.dataset.grams);
+      // Driving the weight again puts the user back on the computed path, so a
+      // previous hand-typed figure is dropped rather than left sitting there
+      // ignoring the slider.
+      S.scan.items[idx].manualKcal = null;
       S.scan.items[idx].manualGrams = Number(t.value);
       $(`[data-gramout="${idx}"]`, b.portion).textContent = `${t.value} g`;
       paintBasis(idx, b);
@@ -537,6 +605,14 @@ function wireItemBlocks(b) {
   };
 
   b.portion.onclick = (ev) => {
+    const rst = ev.target.closest('[data-kcalreset]');
+    if (rst) {
+      const idx = Number(rst.dataset.kcalreset);
+      S.scan.items[idx].manualKcal = null;
+      paintBasis(idx, b);
+      paintTotals(b);
+      return;
+    }
     const r = ev.target.closest('[data-remove]');
     if (!r) return;
     S.scan.items.splice(Number(r.dataset.remove), 1);
@@ -545,6 +621,26 @@ function wireItemBlocks(b) {
 }
 
 const gramsOf = (it) => it.manualGrams ?? N.estimateGrams(it.food, it.portion).grams;
+
+/**
+ * Nutrition for one item, honouring a hand-typed calorie override.
+ *
+ * When kcal is overridden the macros scale by the same ratio, so the
+ * protein/carb/fat split stays proportional instead of silently contradicting
+ * the number on screen. A food with no macros (kcal 0) scales to nothing rather
+ * than dividing by zero.
+ */
+function macrosOf(it) {
+  const mac = N.macrosFor(it.food, gramsOf(it));
+  if (it.manualKcal == null) return mac;
+  const k = mac.kcal > 0 ? it.manualKcal / mac.kcal : 0;
+  return {
+    kcal: it.manualKcal,
+    p: +(mac.p * k).toFixed(1),
+    c: +(mac.c * k).toFixed(1),
+    f: +(mac.f * k).toFixed(1),
+  };
+}
 
 function syncGrams(idx, b) {
   const it = S.scan.items[idx];
@@ -556,20 +652,48 @@ function syncGrams(idx, b) {
   paintTotals(b);
 }
 
+/**
+ * The line under the calorie box, which has to say where the number came from.
+ *
+ * An overridden figure is called out explicitly: once it is typed in, nothing
+ * else on the card explains why the calories stopped following the weight, and
+ * leaving that unexplained is how a tracker starts looking broken.
+ */
+function basisHTML(it, mac) {
+  if (it.manualKcal != null) {
+    return `<b style="color:var(--warn)">手動填寫的熱量</b> —— 不隨重量變動，按「↺ 用估算值」可回到 ${mac.kcal} kcal。`;
+  }
+  const basis = it.manualGrams ? '手動調整重量' : N.estimateGrams(it.food, it.portion).basis;
+  const est = it.food?.estimated ? '，營養值為 AI 估計' : '';
+  return `估算依據：${esc(basis)}${est} → <b>${mac.kcal} kcal</b>`;
+}
+
 function paintBasis(idx, b) {
   const it = S.scan.items[idx];
-  const g = gramsOf(it);
-  const mac = N.macrosFor(it.food, g);
-  const basis = it.manualGrams ? '手動調整重量' : N.estimateGrams(it.food, it.portion).basis;
+  const computed = N.macrosFor(it.food, gramsOf(it));
   const el = $(`[data-basis="${idx}"]`, b.portion);
-  if (el) el.innerHTML = `估算依據：${esc(basis)} → <b>${mac.kcal} kcal</b>`;
+  if (el) el.innerHTML = basisHTML(it, computed);
+  // Only write the box when the value is computed; rewriting it while the user
+  // types would fight the caret.
+  const box = $(`[data-kcal="${idx}"]`, b.portion);
+  if (box && it.manualKcal == null) box.value = computed.kcal;
+  const reset = $(`[data-kcalreset="${idx}"]`, b.portion);
+  if (reset) reset.hidden = it.manualKcal == null;
 }
 
 function currentItems() {
   return S.scan.items.map((it) => {
     const grams = gramsOf(it);
-    const mac = N.macrosFor(it.food, grams);
-    return { foodId: it.food.id, name: it.food.zh, grams, ...mac, portion: { ...it.portion } };
+    const mac = macrosOf(it);
+    return {
+      foodId: it.food.id,
+      name: it.food.zh,
+      grams,
+      ...mac,
+      manualKcal: it.manualKcal ?? null,
+      estimated: !!it.food.estimated,
+      portion: { ...it.portion },
+    };
   });
 }
 
@@ -980,10 +1104,15 @@ function mountCustomFood(domId, onCreated) {
  */
 function rescaleItem(item, grams) {
   const food = N.getFood(item.foodId);
-  if (food) return { ...item, grams, ...N.macrosFor(food, grams) };
+  // manualKcal is dropped: the weight is what the user is driving now, and
+  // keeping the override would freeze the calories against the grams beside it.
+  if (food) return { ...item, grams, manualKcal: null, ...N.macrosFor(food, grams) };
   const k = item.grams > 0 ? grams / item.grams : 0;
   const r = (v) => Math.round((v || 0) * k * 10) / 10;
-  return { ...item, grams, kcal: Math.round((item.kcal || 0) * k), p: r(item.p), c: r(item.c), f: r(item.f) };
+  return {
+    ...item, grams, manualKcal: null,
+    kcal: Math.round((item.kcal || 0) * k), p: r(item.p), c: r(item.c), f: r(item.f),
+  };
 }
 
 const localInput = (ts) => {
@@ -1027,6 +1156,16 @@ async function entrySheet(id) {
       <button class="btn btn-primary btn-lg" id="es-save" style="flex:1">儲存</button>
       <button class="btn btn-ghost btn-lg" id="es-del">刪除</button>
     </div>`, () => {
+    const paintTotalsOnly = () => {
+      const sum = N.sumItems(draft.items);
+      draft.kcal = sum.kcal; draft.p = sum.p; draft.c = sum.c; draft.f = sum.f;
+      const el = $('#es-totals');
+      if (el) {
+        el.innerHTML = `<span class="t-kcal">${Math.round(sum.kcal)}<small style="font-size:.9rem"> kcal</small></span>`
+          + `<span class="t-macro">蛋白 ${sum.p}g · 碳水 ${sum.c}g · 脂肪 ${sum.f}g</span>`;
+      }
+    };
+
     const paintItems = () => {
       if (!isMeal) return;
       const box = $('#es-items');
@@ -1034,35 +1173,59 @@ async function entrySheet(id) {
         ? draft.items.map((it, i) => `
           <div class="es-item" data-i="${i}">
             <div class="es-item-main">
-              <b>${esc(it.name)}</b>
-              <small>${Math.round(it.kcal || 0)} kcal${it.p != null ? ` · P${it.p} C${it.c} F${it.f}` : ''}</small>
+              <b>${esc(it.name)}${it.estimated ? ' <span class="est-tag">AI 估計</span>' : ''}</b>
+              <small data-macro="${i}">${it.p != null ? `P${it.p} C${it.c} F${it.f}` : '營養素未填'}</small>
             </div>
             <input class="input gram-input" type="number" inputmode="numeric" min="1" max="5000"
                    data-g="${i}" value="${Math.round(it.grams || 0)}" aria-label="${esc(it.name)} 公克數">
             <span class="muted" style="font-size:.78rem">g</span>
+            <input class="input gram-input" type="number" inputmode="numeric" min="0" max="9000"
+                   data-k="${i}" value="${Math.round(it.kcal || 0)}" aria-label="${esc(it.name)} 熱量">
+            <span class="muted" style="font-size:.78rem">kcal</span>
             <button class="icon-btn" data-rm="${i}" aria-label="移除">✕</button>
           </div>`).join('')
         : '<p class="hint">這筆沒有品項，熱量會以 0 計算。</p>';
 
-      const sum = N.sumItems(draft.items);
-      draft.kcal = sum.kcal; draft.p = sum.p; draft.c = sum.c; draft.f = sum.f;
-      $('#es-totals').innerHTML = `<span class="t-kcal">${Math.round(sum.kcal)}<small style="font-size:.9rem"> kcal</small></span>`
-        + `<span class="t-macro">蛋白 ${sum.p}g · 碳水 ${sum.c}g · 脂肪 ${sum.f}g</span>`;
+      paintTotalsOnly();
 
       $$('[data-g]', box).forEach((inp) => {
         inp.addEventListener('input', () => {
           const i = Number(inp.dataset.g);
           const g = Math.min(5000, Math.max(1, Number(inp.value) || 0));
           draft.items[i] = rescaleItem(draft.items[i], g);
-          // Repaint totals only; rebuilding the rows here would steal focus from
-          // the field being typed into.
-          const sum2 = N.sumItems(draft.items);
-          draft.kcal = sum2.kcal; draft.p = sum2.p; draft.c = sum2.c; draft.f = sum2.f;
-          $('#es-totals').innerHTML = `<span class="t-kcal">${Math.round(sum2.kcal)}<small style="font-size:.9rem"> kcal</small></span>`
-            + `<span class="t-macro">蛋白 ${sum2.p}g · 碳水 ${sum2.c}g · 脂肪 ${sum2.f}g</span>`;
-          const row = inp.closest('.es-item').querySelector('small');
+          // Totals only; rebuilding the rows here would steal focus from the
+          // field being typed into.
+          paintTotalsOnly();
           const it = draft.items[i];
-          row.textContent = `${Math.round(it.kcal || 0)} kcal${it.p != null ? ` · P${it.p} C${it.c} F${it.f}` : ''}`;
+          const row = inp.closest('.es-item');
+          row.querySelector('[data-macro]').textContent =
+            it.p != null ? `P${it.p} C${it.c} F${it.f}` : '營養素未填';
+          // The weight drives the calories again, so any hand-typed figure here
+          // is replaced rather than left contradicting the grams beside it.
+          row.querySelector('[data-k]').value = Math.round(it.kcal || 0);
+        });
+      });
+      $$('[data-k]', box).forEach((inp) => {
+        inp.addEventListener('input', () => {
+          const i = Number(inp.dataset.k);
+          const it = draft.items[i];
+          const want = Math.max(0, Math.min(9000, Number(inp.value) || 0));
+          // Scale the macros with it, so the split cannot end up describing a
+          // different number from the one on screen.
+          const k = it.kcal > 0 ? want / it.kcal : 0;
+          draft.items[i] = {
+            ...it,
+            kcal: want,
+            p: +((it.p || 0) * k).toFixed(1),
+            c: +((it.c || 0) * k).toFixed(1),
+            f: +((it.f || 0) * k).toFixed(1),
+            manualKcal: want,
+          };
+          const row = inp.closest('.es-item');
+          const now = draft.items[i];
+          row.querySelector('[data-macro]').textContent =
+            now.p != null ? `P${now.p} C${now.c} F${now.f}` : '營養素未填';
+          paintTotalsOnly();
         });
       });
       $$('[data-rm]', box).forEach((btn) => {
@@ -1357,8 +1520,8 @@ RENDERERS.settings = (b, root) => {
     b.customCount.textContent = list.length ? `${list.length} 項` : '';
     b.customList.innerHTML = list.length ? list.map((f) => `
       <div class="entry">
-        <div class="entry-thumb">✎</div>
-        <div class="entry-main"><b>${esc(f.zh)}</b><small>${N.catName(f.cat)}${f.macrosUnknown ? ' · 營養素未填' : ` · P${f.p} C${f.c} F${f.f}`}</small></div>
+        <div class="entry-thumb">${f.estimated ? '☁' : '✎'}</div>
+        <div class="entry-main"><b>${esc(f.zh)}${f.estimated ? ' <span class="est-tag">AI 估計</span>' : ''}</b><small>${N.catName(f.cat)}${f.macrosUnknown ? ' · 營養素未填' : ` · P${f.p} C${f.c} F${f.f}`}${f.estNote ? ` · ${esc(f.estNote)}` : ''}</small></div>
         <div class="entry-right"><b>${f.kcal}</b><small>kcal/100g</small></div>
         <button class="icon-btn entry-del" data-del-food="${f.id}" aria-label="刪除">✕</button>
       </div>`).join('') : emptyBox('還沒有自訂品項，在「手動加餐」裡可以新增', '✎');

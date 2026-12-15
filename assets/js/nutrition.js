@@ -132,6 +132,38 @@ export const customFoods = () => _custom;
  * so the macro charts can say "unknown" rather than quietly counting it as zero
  * protein, zero carbs, zero fat.
  */
+/**
+ * Build a food row from a nutrition estimate the model produced.
+ *
+ * Kept separate from makeCustomFood on purpose. A row the user typed in is
+ * something they vouch for; a row a model generated is a guess, and the two must
+ * not be indistinguishable once they are both sitting in the same table. The
+ * `estimated` flag is what every surface keys off to label it, and the worker
+ * has already range-checked and macro-cross-checked the numbers before here.
+ */
+export function makeEstimatedFood(f) {
+  const label = String(f?.name || '').trim();
+  if (!label) throw new Error('缺少品項名稱');
+  const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+  return {
+    id: `ai_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    zh: label,
+    en: label,
+    kcal: Math.round(num(f.kcal, 0) * 10) / 10,
+    p: +num(f.p, 0).toFixed(1),
+    c: +num(f.c, 0).toFixed(1),
+    f: +num(f.f, 0).toFixed(1),
+    serve: Math.max(1, Math.round(num(f.serve, 200))),
+    dens: num(f.dens, 0.8),
+    cat: CATEGORIES.some((c) => c.id === f.cat) ? f.cat : 'dish',
+    shape: 'bulk',
+    custom: true,
+    estimated: true,
+    estNote: String(f.note || '').trim(),
+    addedAt: Date.now(),
+  };
+}
+
 export function makeCustomFood({ name, kcal, basis = 'per100', serveGrams = 300, p, c, f, cat = 'dish' }) {
   const label = String(name || '').trim();
   if (!label) throw new Error('請輸入品項名稱');

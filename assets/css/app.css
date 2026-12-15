@@ -514,3 +514,16 @@ details.custom-food[open]>summary{margin-bottom:12px}
 .es-item-main small{color:var(--text-dim);font-size:.74rem;font-family:var(--mono)}
 .es-item .gram-input{width:5em;flex:none;text-align:right}
 #es-totals{margin-top:12px}
+
+/* ---------- editable calories ---------- */
+.kcal-row{display:flex;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap}
+.kcal-row>label{font-size:.78rem;color:var(--text-dim);min-width:2.6em}
+.kcal-input{width:6.5em;flex:none;text-align:right;font-family:var(--mono);font-weight:700}
+/* A hand-typed figure no longer follows the weight, so it must not look like a
+   computed one. */
+.kcal-input:not(:placeholder-shown){border-color:var(--stroke-strong)}
+.est-tag{
+  font-size:.62rem;font-weight:700;letter-spacing:.03em;vertical-align:middle;
+  padding:2px 6px;border-radius:var(--r-pill);
+  background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn)
+}

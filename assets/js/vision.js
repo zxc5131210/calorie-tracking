@@ -122,6 +122,42 @@ export async function pingCloud({ timeoutMs = 45000 } = {}) {
   return analyzeRemote(blob, { catalog: ['白飯'], timeoutMs });
 }
 
+/**
+ * Ask the service for per-100 g nutrition for dishes the table does not have.
+ *
+ * The same endpoint and token as recognition, so there is one thing to
+ * configure and one quota to watch. Returns both what was accepted and what the
+ * server rejected, because "the model answered but the numbers were impossible"
+ * is a different problem from "the call failed" and the UI says so differently.
+ */
+export async function lookupFoods(names, { timeoutMs = 45000 } = {}) {
+  if (!cloudReady()) throw new Error('尚未設定辨識服務');
+  const list = [...new Set((names || []).map((n) => String(n || '').trim()).filter(Boolean))].slice(0, 8);
+  if (!list.length) return { foods: [], rejected: [] };
+
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(cloud.endpoint, {
+      method: 'POST',
+      signal: ctl.signal,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cloud.token}` },
+      body: JSON.stringify({ lookup: list }),
+    });
+    const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return {
+      foods: data.foods || [],
+      rejected: data.rejected || [],
+      meta: { ms: data.ms, model: data.model, remaining: data.remaining },
+    };
+  } catch (e) {
+    throw new Error(e.name === 'AbortError' ? '營養查詢逾時' : (e.message || String(e)));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Fuzzy match a free-text dish name onto a table row. */
 export function matchFood(text, table = foods()) {
   const t = String(text).toLowerCase().replace(/[^a-z\u4e00-\u9fff ]/g, ' ').trim();
