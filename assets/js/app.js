@@ -592,6 +592,10 @@ function wireItemBlocks(b) {
     if (t.dataset.kcal !== undefined) {
       const idx = Number(t.dataset.kcal);
       const v = Number(t.value);
+      // An empty box means "being typed into", not "use the estimate". Treating
+      // it as the latter wrote the estimate straight back after every clear, so
+      // the field could not actually be emptied to type a new number. The
+      // estimate is restored on blur instead, in the focusout handler below.
       S.scan.items[idx].manualKcal = t.value === '' || !Number.isFinite(v) ? null : Math.max(0, Math.min(9000, v));
       paintBasis(idx, b);
       paintTotals(b);
@@ -608,6 +612,20 @@ function wireItemBlocks(b) {
       paintTotals(b);
     }
   };
+
+  // Leaving an empty calorie box falls back to the estimate. Bound with capture
+  // because focusout does not bubble in every engine.
+  b.portion.addEventListener('focusout', (ev) => {
+    const t = ev.target;
+    if (t?.dataset?.kcal === undefined) return;
+    const idx = Number(t.dataset.kcal);
+    if (t.value.trim() === '' || !Number.isFinite(Number(t.value))) {
+      S.scan.items[idx].manualKcal = null;
+      t.value = N.macrosFor(S.scan.items[idx].food, gramsOf(S.scan.items[idx])).kcal;
+      paintBasis(idx, b);
+      paintTotals(b);
+    }
+  });
 
   b.portion.onclick = (ev) => {
     const rst = ev.target.closest('[data-kcalreset]');
@@ -678,10 +696,11 @@ function paintBasis(idx, b) {
   const computed = N.macrosFor(it.food, gramsOf(it));
   const el = $(`[data-basis="${idx}"]`, b.portion);
   if (el) el.innerHTML = basisHTML(it, computed);
-  // Only write the box when the value is computed; rewriting it while the user
-  // types would fight the caret.
+  // Never write into the box the user is in. This is the whole reason clearing
+  // it used to be impossible: the repaint put the estimate back on the very
+  // keystroke that emptied it.
   const box = $(`[data-kcal="${idx}"]`, b.portion);
-  if (box && it.manualKcal == null) box.value = computed.kcal;
+  if (box && it.manualKcal == null && box !== document.activeElement) box.value = computed.kcal;
   const reset = $(`[data-kcalreset="${idx}"]`, b.portion);
   if (reset) reset.hidden = it.manualKcal == null;
 }
@@ -1107,17 +1126,29 @@ function mountCustomFood(domId, onCreated) {
  * ratio instead. Falling back keeps an old record editable rather than making it
  * read-only, or worse, silently zeroing its calories.
  */
-function rescaleItem(item, grams) {
+/**
+ * Nutrition for an item at a given weight, derived from a STABLE reference.
+ *
+ * The reference is the food table when the row still exists, and otherwise the
+ * `_base` snapshot taken when the sheet opened. It is never the item's current
+ * values, which is the bug this replaces: the calorie box scaled the live p/c/f
+ * on every keystroke, so emptying the field once multiplied them by zero and no
+ * later edit could bring them back -- the macros were destroyed silently while
+ * the calorie figure looked fine.
+ */
+function baseMacros(item, grams) {
   const food = N.getFood(item.foodId);
+  if (food) return N.macrosFor(food, grams);
+  const b = item._base || item;
+  const k = b.grams > 0 ? grams / b.grams : 0;
+  const r = (v) => Math.round((v || 0) * k * 10) / 10;
+  return { kcal: Math.round((b.kcal || 0) * k), p: r(b.p), c: r(b.c), f: r(b.f) };
+}
+
+function rescaleItem(item, grams) {
   // manualKcal is dropped: the weight is what the user is driving now, and
   // keeping the override would freeze the calories against the grams beside it.
-  if (food) return { ...item, grams, manualKcal: null, ...N.macrosFor(food, grams) };
-  const k = item.grams > 0 ? grams / item.grams : 0;
-  const r = (v) => Math.round((v || 0) * k * 10) / 10;
-  return {
-    ...item, grams, manualKcal: null,
-    kcal: Math.round((item.kcal || 0) * k), p: r(item.p), c: r(item.c), f: r(item.f),
-  };
+  return { ...item, grams, manualKcal: null, ...baseMacros(item, grams) };
 }
 
 const localInput = (ts) => {
@@ -1131,7 +1162,15 @@ async function entrySheet(id) {
   const entry = S.entries.find((e) => e.id === id);
   if (!entry) { toast('找不到這筆紀錄', 'err'); return; }
   // A clone, so abandoning the sheet cannot leave edited values in S.entries.
-  let draft = { ...entry, items: (entry.items || []).map((i) => ({ ...i })) };
+  // _base is the reference every later recalculation scales from, captured
+  // before any editing can change the values it would otherwise read back.
+  let draft = {
+    ...entry,
+    items: (entry.items || []).map((i) => ({
+      ...i,
+      _base: { grams: i.grams, kcal: i.kcal, p: i.p, c: i.c, f: i.f },
+    })),
+  };
   const isMeal = draft.type === 'meal';
 
   let photoUrl = null;
@@ -1194,8 +1233,14 @@ async function entrySheet(id) {
       paintTotalsOnly();
 
       $$('[data-g]', box).forEach((inp) => {
+        inp.addEventListener('blur', () => {
+          if (inp.value.trim() === '' || Number(inp.value) < 1) {
+            inp.value = Math.round(draft.items[Number(inp.dataset.g)].grams || 1);
+          }
+        });
         inp.addEventListener('input', () => {
           const i = Number(inp.dataset.g);
+          if (inp.value.trim() === '') return;   // mid-typing, not zero grams
           const g = Math.min(5000, Math.max(1, Number(inp.value) || 0));
           draft.items[i] = rescaleItem(draft.items[i], g);
           // Totals only; rebuilding the rows here would steal focus from the
@@ -1211,26 +1256,41 @@ async function entrySheet(id) {
         });
       });
       $$('[data-k]', box).forEach((inp) => {
-        inp.addEventListener('input', () => {
+        const applyKcal = (raw) => {
           const i = Number(inp.dataset.k);
           const it = draft.items[i];
-          const want = Math.max(0, Math.min(9000, Number(inp.value) || 0));
-          // Scale the macros with it, so the split cannot end up describing a
-          // different number from the one on screen.
-          const k = it.kcal > 0 ? want / it.kcal : 0;
-          draft.items[i] = {
-            ...it,
-            kcal: want,
-            p: +((it.p || 0) * k).toFixed(1),
-            c: +((it.c || 0) * k).toFixed(1),
-            f: +((it.f || 0) * k).toFixed(1),
-            manualKcal: want,
-          };
-          const row = inp.closest('.es-item');
+          const base = baseMacros(it, it.grams);
+          if (raw.trim() === '' || !Number.isFinite(Number(raw))) {
+            // Empty while focused means mid-typing. Restore the computed figure
+            // rather than committing a zero that would scale the macros away.
+            draft.items[i] = { ...it, manualKcal: null, ...base };
+          } else {
+            const want = Math.max(0, Math.min(9000, Number(raw)));
+            // Scaled from `base`, never from the item's own current values, so
+            // repeated keystrokes cannot compound and a zero cannot be absorbing.
+            const k = base.kcal > 0 ? want / base.kcal : 0;
+            draft.items[i] = {
+              ...it,
+              kcal: want,
+              p: +((base.p || 0) * k).toFixed(1),
+              c: +((base.c || 0) * k).toFixed(1),
+              f: +((base.f || 0) * k).toFixed(1),
+              manualKcal: want,
+            };
+          }
           const now = draft.items[i];
-          row.querySelector('[data-macro]').textContent =
+          inp.closest('.es-item').querySelector('[data-macro]').textContent =
             now.p != null ? `P${now.p} C${now.c} F${now.f}` : '營養素未填';
           paintTotalsOnly();
+        };
+
+        inp.addEventListener('input', () => applyKcal(inp.value));
+        inp.addEventListener('blur', () => {
+          if (inp.value.trim() === '' || !Number.isFinite(Number(inp.value))) {
+            const i = Number(inp.dataset.k);
+            inp.value = Math.round(baseMacros(draft.items[i], draft.items[i].grams).kcal);
+            applyKcal(inp.value);
+          }
         });
       });
       $$('[data-rm]', box).forEach((btn) => {
@@ -1247,6 +1307,8 @@ async function entrySheet(id) {
       if (!Number.isFinite(ts)) { toast('時間格式不正確', 'err'); return; }
       const next = {
         ...draft,
+        // _base is sheet-local scaffolding and must not be written to storage.
+        items: draft.items.map(({ _base, ...rest }) => rest),
         ts,
         title: $('#es-title').value.trim(),
         amount: Number($('#es-amount').value) || 0,
