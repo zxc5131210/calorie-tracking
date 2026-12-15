@@ -223,7 +223,7 @@ function entryHTML(e) {
   }
   const names = (e.items || []).map((i) => i.name).join('、');
   return `<div class="entry" data-id="${e.id}" data-open="${e.id}">
-    <div class="entry-thumb" data-thumb="${e.id}">${e.source === 'ai' ? '📷' : '🍱'}</div>
+    <div class="entry-thumb" data-thumb="${e.id}"><img alt="" loading="lazy" hidden><i>${e.source === 'ai' ? '📷' : '🍱'}</i></div>
     <div class="entry-main"><b>${esc(e.title || names || '一餐')}</b><small>${fmtTime(e.ts)} · ${esc(names) || '—'}${e.amount ? ` · ${fmtMoney(e.amount)}` : ''}</small></div>
     <div class="entry-right"><b>${Math.round(e.kcal || 0)}</b><small>kcal</small></div>
     <button class="icon-btn entry-del" data-del="${e.id}" aria-label="刪除">✕</button>
@@ -264,9 +264,16 @@ async function paintThumbs(root) {
       const blob = await db.getPhoto(id);
       // isConnected: the list may have been repainted while this was awaiting.
       if (!blob || !slot.isConnected) continue;
+      const img = slot.querySelector('img');
+      if (!img) continue;
       const url = URL.createObjectURL(blob);
       thumbUrls.push(url);
-      slot.innerHTML = `<img src="${url}" alt="" loading="lazy">`;
+      // Only attributes change, never the structure. Replacing innerHTML here
+      // detached whatever the user's finger was already on, so a tap that
+      // landed between touchstart and click lost its [data-open] ancestor and
+      // did nothing -- which is the other half of "I have to tap twice".
+      img.src = url;
+      img.hidden = false;
       slot.classList.add('has-img');
     } catch { /* one unreadable photo must not stop the rest */ }
   }
@@ -1274,7 +1281,7 @@ const localInput = (ts) => {
 };
 
 /** Open one record for viewing and editing. */
-async function entrySheet(id) {
+function entrySheet(id) {
   const entry = S.entries.find((e) => e.id === id);
   if (!entry) { toast('找不到這筆紀錄', 'err'); return; }
   // A clone, so abandoning the sheet cannot leave edited values in S.entries.
@@ -1289,17 +1296,12 @@ async function entrySheet(id) {
   };
   const isMeal = draft.type === 'meal';
 
-  let photoUrl = null;
-  try {
-    const blob = await db.getPhoto(id);
-    if (blob) photoUrl = URL.createObjectURL(blob);
-  } catch { /* no photo is normal: they do not sync between devices */ }
 
   const catOpts = N.EXPENSE_CATS.map((c) =>
     `<option value="${c.id}" ${c.id === draft.cat ? 'selected' : ''}>${c.ico} ${c.zh}</option>`).join('');
 
   openSheet(isMeal ? '編輯餐點' : '編輯支出', `
-    ${photoUrl ? `<img class="sheet-photo" src="${photoUrl}" alt="這餐的照片">` : ''}
+    <img class="sheet-photo" data-sheet-photo hidden alt="這餐的照片">
     <div class="form-grid">
       <div class="field span2"><label>名稱</label>
         <input class="input" id="es-title" value="${esc(draft.title || '')}" placeholder="${isMeal ? '一餐' : '支出'}"></div>
@@ -1454,15 +1456,37 @@ async function entrySheet(id) {
     });
   });
 
-  // The sheet's markup is replaced on the next open, so the image element goes
-  // with it; the URL behind it has to be released explicitly.
-  if (photoUrl) {
-    const root = $('#sheet-root');
-    const obs = new MutationObserver(() => {
-      if (root.hidden) { URL.revokeObjectURL(photoUrl); obs.disconnect(); }
-    });
-    obs.observe(root, { attributes: true, attributeFilter: ['hidden'] });
-  }
+  // The photo is fetched AFTER the sheet is on screen, never before it.
+  //
+  // getPhoto falls back to Firestore when the image is not on this device, and
+  // awaiting that first meant the tap did nothing for the length of a network
+  // round trip -- measured at 393 ms on a fast connection for a record that has
+  // NO photo at all, and seconds on a phone, which reads as "I have to tap
+  // twice". The form is the content here; the image is decoration and can
+  // arrive late.
+  loadSheetPhoto(id);
+}
+
+async function loadSheetPhoto(id) {
+  const img = $('[data-sheet-photo]', $('#sheet-body'));
+  if (!img) return;
+  let url = null;
+  try {
+    const blob = await db.getPhoto(id);
+    if (!blob) return;
+    // The sheet may have been closed, or a different record opened, while this
+    // was in flight; writing into a stale element would show the wrong photo.
+    if (!img.isConnected || $('#sheet-root').hidden) return;
+    url = URL.createObjectURL(blob);
+    img.src = url;
+    img.hidden = false;
+  } catch { /* no photo is normal: older records never uploaded one */ }
+  if (!url) return;
+  const root = $('#sheet-root');
+  const obs = new MutationObserver(() => {
+    if (root.hidden) { URL.revokeObjectURL(url); obs.disconnect(); }
+  });
+  obs.observe(root, { attributes: true, attributeFilter: ['hidden'] });
 }
 
 /* -------------------------- manual entry sheets ------------------------- */
