@@ -424,7 +424,7 @@ async function runAnalysis(b) {
       setPill('ready', '就緒');
       bb.candidates.innerHTML = emptyBox(
         unmatched.length
-          ? `讀到「${unmatched.join('、')}」，但資料庫沒有對應品項。可以在「再加一項」裡自己新增。`
+          ? `讀到「${esc(unmatched.join('、'))}」，但資料庫沒有對應品項。可以在「再加一項」裡自己新增。`
           : '沒有辨識到食物，試試拍清楚一點或手動新增', '☁');
       return;
     }
@@ -452,7 +452,7 @@ async function runAnalysis(b) {
       device: '雲端',
       engine: meta.model || 'cloud',
       scanNote: `辨識出 ${dishes.length} 道菜${usage}。${left}`
-        + (unmatched.length ? `另外讀到「${unmatched.join('、')}」但資料庫沒有對應品項，沒有列入 —— 硬套相近品項會把錯的營養值算進去。` : '')
+        + (unmatched.length ? `另外讀到「${esc(unmatched.join('、'))}」但資料庫沒有對應品項，沒有列入 —— 硬套相近品項會把錯的營養值算進去。` : '')
         + '分量與熱量仍由本機的容器幾何與營養表計算，模型只負責認菜。'
         + learnedNote
         + rejectedNote
@@ -478,7 +478,12 @@ function renderResults(b) {
   wireItemBlocks(b);
   paintTotals(b);
   if (m.scanNote) {
-    b.candidates.innerHTML = `<p class="hint" style="margin:0">${esc(m.scanNote)}</p>`;
+    // scanNote is assembled AS HTML -- it carries <br> between per-dish notes
+    // and <b> on the warnings -- so it is inserted raw. Every value
+    // interpolated into it, including anything the model returned, is passed
+    // through esc() at the point it is added. Escaping here instead printed the
+    // tags as text, which is what the user saw.
+    b.candidates.innerHTML = `<p class="hint" style="margin:0">${m.scanNote}</p>`;
   } else if (m.vlmNote) {
     b.candidates.innerHTML = `<p class="hint" style="margin:0">${esc(m.vlmNote)}${m.vlmError ? ` · 進階模型錯誤：${esc(m.vlmError)}` : ''}</p>`;
   } else if (m.vlmError) {
