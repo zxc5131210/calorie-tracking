@@ -59,6 +59,96 @@ and fill by the client, against a calibrated table.`;
 
 const USER_TEXT = '列出這張照片裡所有的菜。只回傳 JSON。';
 
+/* --------------------------- nutrition lookup --------------------------- */
+
+/**
+ * Second mode: ask for per-100 g nutrition for a dish the catalog does not have.
+ *
+ * This is a deliberate exception to the rule the photo prompt ends with, and it
+ * is worth being explicit about why. Everywhere else in this app the model is
+ * forbidden from producing numbers, because data/foods.json is a measured table
+ * and a model's guess dressed as a lookup is the failure this design exists to
+ * avoid. The user asked for unknown dishes to be filled in anyway, so what comes
+ * back here is an ESTIMATE and is flagged as one all the way to the UI -- never
+ * merged into the shipped table, never shown as if it had been checked.
+ *
+ * Asking for per-100 g rather than per-portion keeps the container-geometry
+ * portion model intact: the estimate replaces one row of the table, not the
+ * arithmetic built on top of it.
+ */
+const FOOD_CATS = ['staple', 'protein', 'dish', 'veg', 'fruit', 'soup', 'drink', 'dairy', 'snack', 'sauce'];
+
+const SYSTEM_NUTRITION = `You provide per-100-gram nutrition estimates for Taiwanese and East Asian dishes.
+
+Return STRICT JSON and nothing else:
+{"foods":[{"name":"...","kcal":0,"p":0,"c":0,"f":0,"serve":0,"dens":0,"cat":"...","note":"..."}]}
+
+For every name the user gives, in the same order, one entry:
+- "name": copied EXACTLY as given.
+- "kcal","p","c","f": per 100 GRAMS of the food as normally served, including
+  cooking oil and sauce. Grams for protein, carbohydrate and fat. These must be
+  self-consistent: 4*p + 4*c + 9*f has to land within about 20% of kcal.
+- "serve": grams in one typical single serving in Taiwan.
+- "dens": g/ml, how heavy the food is for its volume. Soup near 1.0, rice around
+  0.75, deep-fried or airy food 0.3 to 0.5, dense meat 1.0 to 1.1.
+- "cat": one of ${JSON.stringify(FOOD_CATS)}
+- "note": at most 14 Traditional Chinese characters saying what the figure
+  assumes (with skin, sweetened, deep fried). "" if nothing matters.
+
+Base the figures on the Taiwan FDA food composition database and USDA FoodData
+Central where you can. If a dish is unfamiliar, estimate from its components and
+say so in "note" -- do NOT refuse and do NOT return null.`;
+
+/**
+ * Reject a response that cannot be true, rather than letting it reach the table.
+ *
+ * The macro cross-check is the one that matters: a model asked for four numbers
+ * will happily return a kcal that has nothing to do with the p/c/f beside it,
+ * and that inconsistency is invisible once the row is in the database. 35% is
+ * loose on purpose -- rounding and unlisted sugars and oils move it around --
+ * but it still catches an answer that was not computed from anything.
+ */
+function validateFood(f) {
+  const name = String(f?.name || '').trim().slice(0, 40);
+  if (!name) return { ok: false, why: 'name 空白' };
+
+  const num = (v, lo, hi) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= lo && n <= hi ? n : null;
+  };
+  // 900 is just above pure fat (884 kcal/100 g), so anything higher is wrong.
+  const kcal = num(f.kcal, 0, 900);
+  const p = num(f.p, 0, 100);
+  const c = num(f.c, 0, 100);
+  const fat = num(f.f, 0, 100);
+  if (kcal === null) return { ok: false, why: `kcal ${f.kcal} 超出 0-900` };
+  if (p === null || c === null || fat === null) return { ok: false, why: '三大營養素不是 0-100 的數字' };
+
+  const fromMacros = 4 * p + 4 * c + 9 * fat;
+  if (kcal > 20 && fromMacros > 0) {
+    const off = Math.abs(fromMacros - kcal) / kcal;
+    if (off > 0.35) {
+      return { ok: false, why: `kcal ${kcal} 與 4p+4c+9f=${Math.round(fromMacros)} 差 ${Math.round(off * 100)}%` };
+    }
+  }
+
+  return {
+    ok: true,
+    food: {
+      name,
+      kcal: Math.round(kcal * 10) / 10,
+      p: Math.round(p * 10) / 10,
+      c: Math.round(c * 10) / 10,
+      f: Math.round(fat * 10) / 10,
+      serve: num(f.serve, 1, 2000) ?? 200,
+      dens: num(f.dens, 0.2, 1.5) ?? 0.8,
+      cat: FOOD_CATS.includes(f.cat) ? f.cat : 'dish',
+      note: String(f.note || '').trim().slice(0, 40),
+    },
+  };
+}
+
+
 /* ------------------------------- providers ------------------------------- */
 
 /**
@@ -67,7 +157,15 @@ const USER_TEXT = '列出這張照片裡所有的菜。只回傳 JSON。';
  * provider cannot change what the client sees.
  */
 const PROVIDERS = {
-  async anthropic({ key, model, imageB64, mime, catalog, tuning }) {
+  async anthropic({ key, model, imageB64, mime, catalog, names, tuning }) {
+    // `names` set means a nutrition lookup, which carries no image at all.
+    const content = names
+      ? [{ type: 'text', text: `NAMES:\n${names.join('\n')}` }]
+      : [
+        { type: 'image', source: { type: 'base64', media_type: mime, data: imageB64 } },
+        ...(catalog.length ? [{ type: 'text', text: `CATALOG:\n${catalog.join('\n')}` }] : []),
+        { type: 'text', text: USER_TEXT },
+      ];
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -79,15 +177,8 @@ const PROVIDERS = {
         model,
         max_tokens: 1200,
         ...tuning,
-        system: SYSTEM,
-        messages: [{
-          role: 'user',
-          content: [
-            { type: 'image', source: { type: 'base64', media_type: mime, data: imageB64 } },
-            ...(catalog.length ? [{ type: 'text', text: `CATALOG:\n${catalog.join('\n')}` }] : []),
-            { type: 'text', text: USER_TEXT },
-          ],
-        }],
+        system: names ? SYSTEM_NUTRITION : SYSTEM,
+        messages: [{ role: 'user', content }],
       }),
     });
     const body = await res.json().catch(() => ({}));
@@ -98,21 +189,21 @@ const PROVIDERS = {
     };
   },
 
-  async gemini({ key, model, imageB64, mime, catalog, tuning }) {
+  async gemini({ key, model, imageB64, mime, catalog, names, tuning }) {
+    const reqParts = names
+      ? [{ text: `NAMES:\n${names.join('\n')}` }]
+      : [
+        { inline_data: { mime_type: mime, data: imageB64 } },
+        ...(catalog.length ? [{ text: `CATALOG:\n${catalog.join('\n')}` }] : []),
+        { text: USER_TEXT },
+      ];
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM }] },
-        contents: [{
-          role: 'user',
-          parts: [
-            { inline_data: { mime_type: mime, data: imageB64 } },
-            ...(catalog.length ? [{ text: `CATALOG:\n${catalog.join('\n')}` }] : []),
-            { text: USER_TEXT },
-          ],
-        }],
+        systemInstruction: { parts: [{ text: names ? SYSTEM_NUTRITION : SYSTEM }] },
+        contents: [{ role: 'user', parts: reqParts }],
         // Forces syntactically valid JSON, which removes a whole class of
         // parse failure. The lenient parser below stays anyway, because
         // "valid JSON" and "the shape we asked for" are different promises.
@@ -196,6 +287,10 @@ function unsupportedParam(message, model) {
  * moves.
  */
 const DEFAULT_DAILY_LIMIT = 200;
+
+const quotaMessage = (q) =>
+  `今天的辨識次數已用完（每日上限 ${q.limit} 次），明天 UTC 00:00 重置。`
+  + '上限是用來擋住 token 外流後把額度燒光，要調整請改 wrangler.toml 的 DAILY_LIMIT。';
 
 async function reserveQuota(env) {
   const limit = Number(env.DAILY_LIMIT ?? DEFAULT_DAILY_LIMIT);
@@ -400,6 +495,60 @@ export default {
       return json(env, 400, { error: `請求格式錯誤：${e.message}` });
     }
 
+    // Nutrition lookup: a different job on the same endpoint, so the client
+    // keeps one URL and one token and the quota covers both. Checked before the
+    // image, because this mode legitimately has no image.
+    const names = Array.isArray(payload.lookup)
+      ? [...new Set(payload.lookup.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 8)
+      : null;
+    if (names && !names.length) return json(env, 400, { error: 'lookup 是空的' });
+
+    if (names) {
+      const quotaL = await reserveQuota(env);
+      if (!quotaL.ok) return json(env, 429, { error: quotaMessage(quotaL) });
+
+      const tL = Date.now();
+      let providerL, outL, modelL;
+      try {
+        providerL = pickProvider(env);
+        ({ out: outL, model: modelL } = await callProvider(providerL, env, { names }));
+      } catch (e) {
+        const status = e instanceof ProviderError ? e.status : 502;
+        return json(env, status === 401 || status === 403 ? 502 : status, {
+          error: status === 401 || status === 403
+            ? `模型供應商拒絕了這個 API key：${e.message}`
+            : `營養查詢失敗：${e.message}`,
+        });
+      }
+
+      let parsedL;
+      try {
+        parsedL = extractJson(outL.text);
+      } catch (e) {
+        return json(env, 502, { error: `營養查詢回傳不是 JSON：${e.message}`, raw: (outL.text || '').slice(0, 800) });
+      }
+
+      // Validated here rather than in the client: a figure that cannot be true
+      // must never reach the food table, and the client is the easier thing to
+      // bypass.
+      const foods = [];
+      const rejected = [];
+      for (const f of (parsedL.foods || []).slice(0, 8)) {
+        const v = validateFood(f);
+        if (v.ok) foods.push(v.food);
+        else rejected.push({ name: String(f?.name || '?').slice(0, 40), why: v.why });
+      }
+      return json(env, 200, {
+        foods,
+        rejected,
+        asked: names,
+        model: `${providerL.name}/${modelL}`,
+        ms: Date.now() - tL,
+        remaining: quotaL.remaining,
+        usage: outL.usage,
+      });
+    }
+
     const imageB64 = String(payload.image || '').split(',').pop();
     if (!imageB64) return json(env, 400, { error: '沒有收到照片' });
     if (imageB64.length > MAX_IMAGE_B64) {
@@ -409,12 +558,7 @@ export default {
     const catalog = (Array.isArray(payload.catalog) ? payload.catalog : []).slice(0, 800).map(String);
 
     const quota = await reserveQuota(env);
-    if (!quota.ok) {
-      return json(env, 429, {
-        error: `今天的辨識次數已用完（每日上限 ${quota.limit} 次），明天 UTC 00:00 重置。`
-          + '上限是用來擋住 token 外流後把額度燒光，要調整請改 wrangler.toml 的 DAILY_LIMIT。',
-      });
-    }
+    if (!quota.ok) return json(env, 429, { error: quotaMessage(quota) });
 
     const t0 = Date.now();
     let provider, out, model;

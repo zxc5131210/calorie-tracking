@@ -254,5 +254,57 @@ modelCacheReset();
 r = await call({ image: IMG }, { env: { ...ENV, DAILY_LIMIT: '5', QUOTA: { get: async () => { throw new Error('kv down'); } } } });
 check('KV 讀取失敗時放行', r.status === 200, `${r.status}`);
 
+console.log('\n=== 營養查詢模式 ===');
+modelCacheReset();
+const goodFood = (name, over = {}) => ({
+  name, kcal: 260, p: 5.5, c: 28, f: 13.5, serve: 60, dens: 0.75, cat: 'snack', note: '含酥皮', ...over,
+});
+const lookupSays = (foods) => geminiSays(JSON.stringify({ foods }));
+
+nextReply = lookupSays([goodFood('蛋塔')]);
+r = await call({ lookup: ['蛋塔'] });
+check('查詢成功', r.status === 200 && r.json.foods?.length === 1, `${r.status} ${JSON.stringify(r.json).slice(0, 120)}`);
+check('回傳 per-100g 欄位', r.json.foods?.[0]?.kcal === 260 && r.json.foods[0].dens === 0.75, JSON.stringify(r.json.foods?.[0]));
+check('查詢沒有送出圖片', lastCall.body.contents?.[0]?.parts?.every((p) => !p.inline_data), JSON.stringify(lastCall.body.contents?.[0]?.parts));
+check('查詢用的是營養 system prompt', /per-100-gram/.test(JSON.stringify(lastCall.body.systemInstruction)), '');
+
+nextReply = lookupSays([goodFood('a'), goodFood('b')]);
+r = await call({ lookup: ['a', 'a', ' a ', 'b', ''] });
+check('名稱去重並去空白', JSON.stringify(r.json.asked) === JSON.stringify(['a', 'b']), JSON.stringify(r.json.asked));
+
+r = await call({ lookup: [] });
+check('空 lookup -> 400', r.status === 400, `${r.status}`);
+
+console.log('\n=== 不可能成立的營養值要被擋在食物表之外 ===');
+const reject = async (label, over) => {
+  modelCacheReset();
+  nextReply = lookupSays([goodFood('x', over)]);
+  const res = await call({ lookup: ['x'] });
+  check(label, res.status === 200 && res.json.foods.length === 0 && res.json.rejected.length === 1,
+    `foods=${res.json.foods?.length} rejected=${JSON.stringify(res.json.rejected)}`);
+};
+await reject('kcal 超過純脂肪上限', { kcal: 1200 });
+await reject('kcal 是負數', { kcal: -5 });
+await reject('kcal 與三大營養素對不起來', { kcal: 500, p: 1, c: 1, f: 1 });
+await reject('kcal 不是數字', { kcal: 'about 300' });
+await reject('name 空白', { name: '   ' });
+
+console.log('\n=== 可修正而不必整筆丟掉的欄位 ===');
+modelCacheReset();
+nextReply = lookupSays([goodFood('y', { dens: 9, serve: 99999, cat: 'nonsense' })]);
+r = await call({ lookup: ['y'] });
+check('離譜的 dens/serve/cat 用預設值而不是拒絕', r.json.foods?.length === 1
+  && r.json.foods[0].dens === 0.8 && r.json.foods[0].serve === 200 && r.json.foods[0].cat === 'dish',
+  JSON.stringify(r.json.foods?.[0]));
+
+console.log('\n=== 查詢也要計入每日額度 ===');
+modelCacheReset();
+kv = fakeKV();
+nextReply = lookupSays([goodFood('z')]);
+r = await call({ lookup: ['z'] }, { env: { ...ENV, QUOTA: kv, DAILY_LIMIT: '1' } });
+check('第一次放行', r.status === 200, `${r.status}`);
+r = await call({ lookup: ['z'] }, { env: { ...ENV, QUOTA: kv, DAILY_LIMIT: '1' } });
+check('第二次超限 -> 429', r.status === 429, `${r.status}`);
+
 console.log(`\n通過 ${ok} 項，失敗 ${bad} 項`);
 process.exit(bad ? 1 : 0);
