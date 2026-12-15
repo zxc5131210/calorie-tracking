@@ -306,5 +306,45 @@ check('第一次放行', r.status === 200, `${r.status}`);
 r = await call({ lookup: ['z'] }, { env: { ...ENV, QUOTA: kv, DAILY_LIMIT: '1' } });
 check('第二次超限 -> 429', r.status === 429, `${r.status}`);
 
+console.log('\n=== 回傳不是 JSON 時重試一次 ===');
+modelCacheReset();
+let tries2 = 0;
+nextReply = () => {
+  tries2 += 1;
+  // 第一次回散文，第二次才回 JSON —— 這正是實際看到的偶發行為
+  if (tries2 === 1) return geminiSays('抱歉，我需要更多資訊才能估算。')();
+  return lookupSays([goodFood('韭菜盒子')])();
+};
+r = await call({ lookup: ['韭菜盒子'] });
+check('第一次非 JSON 會重試並成功', r.status === 200 && r.json.foods?.length === 1, `${r.status} ${JSON.stringify(r.json).slice(0, 100)}`);
+check('只重試一次', tries2 === 2, `tries=${tries2}`);
+
+modelCacheReset();
+tries2 = 0;
+nextReply = () => { tries2 += 1; return geminiSays('還是散文')(); };
+r = await call({ lookup: ['x'] });
+check('兩次都失敗 -> 502 並附原文', r.status === 502 && typeof r.json.raw === 'string', `${r.status} ${JSON.stringify(r.json).slice(0, 120)}`);
+check('不會無限重試', tries2 === 2, `tries=${tries2}`);
+
+modelCacheReset();
+tries2 = 0;
+nextReply = () => { tries2 += 1; return geminiSays('照片也一樣')(); };
+r = await call({ image: IMG });
+check('照片路徑同樣重試一次', tries2 === 2 && r.status === 502, `tries=${tries2} status=${r.status}`);
+
+console.log('\n=== Anthropic 不得使用 assistant 預填 ===');
+// 曾經在這裡加過 { role:'assistant', content:'{' } 來強制 JSON。mock 測試過得很開心，
+// 但 claude-sonnet-5-5 實際回 400 "This model does not support assistant message
+// prefill"，而且兩種模式一起掛掉。這條斷言是為了不要再犯第二次。
+modelCacheReset();
+nextReply = () => reply(200, {
+  content: [{ text: '{"foods":[{"name":"x","kcal":100,"p":5,"c":10,"f":4,"serve":100,"dens":0.8,"cat":"dish","note":""}]}' }],
+  usage: { input_tokens: 10, output_tokens: 5 },
+})();
+r = await call({ lookup: ['x'] }, { env: { ...ENV, GEMINI_API_KEY: undefined, ANTHROPIC_API_KEY: 'sk-test' } });
+check('anthropic 查詢成功', r.status === 200 && r.json.foods?.[0]?.name === 'x', `${r.status}`);
+check('訊息裡沒有 assistant 輪次', (lastCall.body.messages || []).every((m) => m.role === 'user'),
+  JSON.stringify((lastCall.body.messages || []).map((m) => m.role)));
+
 console.log(`\n通過 ${ok} 項，失敗 ${bad} 項`);
 process.exit(bad ? 1 : 0);

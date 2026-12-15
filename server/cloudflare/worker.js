@@ -178,6 +178,12 @@ const PROVIDERS = {
         max_tokens: 1200,
         ...tuning,
         system: names ? SYSTEM_NUTRITION : SYSTEM,
+        // NO assistant prefill. Seeding the reply with "{" is the usual way to
+        // force JSON out of this provider, and it was tried here -- but
+        // claude-sonnet-5-5 answers 400 "This model does not support assistant
+        // message prefill", so it takes down BOTH modes. Unit tests with a mocked
+        // provider passed it happily; only a real call caught it. JSON is kept on
+        // the rails by the retry in callAndParse instead.
         messages: [{ role: 'user', content }],
       }),
     });
@@ -392,6 +398,29 @@ async function listGeminiModels(key) {
  * One retry after a retirement. The provider's own error text is the signal --
  * guessing from a status code would catch unrelated 404s too.
  */
+/**
+ * Call the provider and parse its answer, retrying once if it was not JSON.
+ *
+ * A malformed reply here is stochastic, not deterministic -- the same request
+ * usually succeeds on the next attempt -- so one retry removes most of what a
+ * user would otherwise see. One, not a loop, because it costs a second call, and
+ * the quota was charged for the request either way.
+ */
+async function callAndParse(provider, env, args) {
+  let last;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { out, model } = await callProvider(provider, env, args);
+    try {
+      return { out, model, parsed: extractJson(out.text) };
+    } catch (e) {
+      last = { e, out, model };
+    }
+  }
+  const err = new ProviderError(502, `回傳不是 JSON：${last.e.message}`);
+  err.raw = (last.out.text || '').slice(0, 800);
+  throw err;
+}
+
 async function callProvider(provider, env, args) {
   let model = await resolveModel(provider, env);
 
@@ -508,24 +537,18 @@ export default {
       if (!quotaL.ok) return json(env, 429, { error: quotaMessage(quotaL) });
 
       const tL = Date.now();
-      let providerL, outL, modelL;
+      let providerL, outL, modelL, parsedL;
       try {
         providerL = pickProvider(env);
-        ({ out: outL, model: modelL } = await callProvider(providerL, env, { names }));
+        ({ out: outL, model: modelL, parsed: parsedL } = await callAndParse(providerL, env, { names }));
       } catch (e) {
         const status = e instanceof ProviderError ? e.status : 502;
         return json(env, status === 401 || status === 403 ? 502 : status, {
           error: status === 401 || status === 403
             ? `模型供應商拒絕了這個 API key：${e.message}`
             : `營養查詢失敗：${e.message}`,
+          ...(e.raw ? { raw: e.raw } : {}),
         });
-      }
-
-      let parsedL;
-      try {
-        parsedL = extractJson(outL.text);
-      } catch (e) {
-        return json(env, 502, { error: `營養查詢回傳不是 JSON：${e.message}`, raw: (outL.text || '').slice(0, 800) });
       }
 
       // Validated here rather than in the client: a figure that cannot be true
@@ -561,10 +584,10 @@ export default {
     if (!quota.ok) return json(env, 429, { error: quotaMessage(quota) });
 
     const t0 = Date.now();
-    let provider, out, model;
+    let provider, out, model, parsed;
     try {
       provider = pickProvider(env);
-      ({ out, model } = await callProvider(provider, env, { imageB64, mime, catalog }));
+      ({ out, model, parsed } = await callAndParse(provider, env, { imageB64, mime, catalog }));
     } catch (e) {
       const status = e instanceof ProviderError ? e.status : 502;
       return json(env, status === 401 || status === 403 ? 502 : status, {
@@ -573,16 +596,10 @@ export default {
         error: status === 401 || status === 403
           ? `模型供應商拒絕了這個 API key：${e.message}`
           : `模型呼叫失敗：${e.message}`,
+        // Hand back the raw text when the reply would not parse: it is the only
+        // way to see why the model was no use.
+        ...(e.raw ? { raw: e.raw } : {}),
       });
-    }
-
-    let parsed;
-    try {
-      parsed = extractJson(out.text);
-    } catch (e) {
-      // Hand back the raw text: the client falls back to the local engine, and
-      // this is the only way to see why the remote one was no use.
-      return json(env, 502, { error: e.message, raw: (out.text || '').slice(0, 1500) });
     }
 
     const dishes = (Array.isArray(parsed.dishes) ? parsed.dishes : []).slice(0, 12)
